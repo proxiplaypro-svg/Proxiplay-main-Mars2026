@@ -340,6 +340,18 @@ async function createMerchantCheckoutSessionHandler(data, context) {
       {reason: "pending_validation"},
     );
   }
+  // CGV V2.1 : toute nouvelle souscription passe par le parcours de demande
+  // (acceptation des CGV, verification, confirmation, Checkout par enseigne).
+  // Le Checkout direct V1 est ferme par defaut, meme quand les paiements LIVE
+  // sont ouverts pour la V2.1 ; reouverture explicite seulement
+  // (MERCHANT_V1_CHECKOUT_ENABLED === "true"). Refus avant toute ecriture.
+  if (String(process.env.MERCHANT_V1_CHECKOUT_ENABLED || "").trim() !== "true") {
+    throw new functions.https.HttpsError(
+      "failed-precondition",
+      "La souscription se fait désormais par une demande depuis votre espace commerçant.",
+      {reason: "v1_checkout_closed"},
+    );
+  }
   // Paiements fermes (defaut) : refus avant toute ecriture et tout appel Stripe.
   assertPaymentsOpen();
   const successUrl = assertAllowedReturnUrl(data?.successUrl, "successUrl");

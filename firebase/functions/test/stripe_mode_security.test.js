@@ -25,6 +25,10 @@ const stripeClientModule = require('../stripe_client');
 const realGetStripeClient = stripeClientModule.getStripeClient;
 const {stripeWebhookHandler} = require('../stripe_webhook');
 const {createMerchantCheckoutSessionHandler} = require('../merchant_checkout');
+// Ces tests portent sur la securite du mode Stripe du Checkout V1 : on
+// l'ouvre explicitement (ferme par defaut depuis la CGV V2.1, voir
+// merchant_checkout.test.js).
+process.env.MERCHANT_V1_CHECKOUT_ENABLED = 'true';
 const {listMerchantInvoicesHandler, createMerchantBillingPortalSessionHandler} =
   require('../merchant_billing_portal');
 const {getMerchantBillingAccountHandler} = require('../merchant_billing_account');
