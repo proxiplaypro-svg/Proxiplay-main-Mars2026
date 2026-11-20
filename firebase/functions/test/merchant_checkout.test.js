@@ -95,6 +95,25 @@ test.beforeEach(async () => {
     reward: {prize_description: 'Carte cadeau de 50 €', prize_value: 50, version: 1}});
   await db.doc('users/merchant').set({user_role: 'commercant', email: 'merchant@example.test', account_status: 'approved'});
   process.env.STRIPE_TAX_MODE = 'tax_rate';
+  // Les tests du Checkout V1 l'ouvrent explicitement (ferme par defaut, CGV V2.1).
+  process.env.MERCHANT_V1_CHECKOUT_ENABLED = 'true';
+});
+
+test('CGV V2.1 : Checkout direct V1 ferme par defaut, meme paiements ouverts ; aucun appel Stripe ni ecriture', async () => {
+  const fakeStripe = makeFakeStripe();
+  stripeClientModule.getStripeClient = () => fakeStripe;
+  for (const value of [undefined, '', 'false', '1', 'TRUE ']) {
+    if (value === undefined) delete process.env.MERCHANT_V1_CHECKOUT_ENABLED;
+    else process.env.MERCHANT_V1_CHECKOUT_ENABLED = value;
+    await assert.rejects(
+      () => createMerchantCheckoutSessionHandler({offerId: 'autonome', ...kUrls}, {auth: {uid: 'merchant'}}),
+      (err) => err.code === 'failed-precondition' && err.details?.reason === 'v1_checkout_closed',
+      String(value),
+    );
+  }
+  assert.equal(fakeStripe.calls.checkoutSessionsCreate.length, 0);
+  assert.equal(fakeStripe.calls.customersCreate.length, 0);
+  assert.equal((await db.doc('merchant_subscriptions/merchant').get()).exists, false);
 });
 
 // --- Autorisations -------------------------------------------------------
