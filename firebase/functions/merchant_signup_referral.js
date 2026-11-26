@@ -10,13 +10,15 @@
 //   a la premiere connexion, termine un rattachement interrompu. Aucune tache
 //   planifiee ; les operations incompletes restent identifiables
 //   (_merchant_signup_operations, status != 'completed').
-// - Le rattachement ne donne droit a rien : la recompense ambassadeur (50 EUR
-//   en bons cadeaux) suit le premier abonnement paye confirme puis
-//   l'approbation Admin (merchant_referral_engine).
+// - Le rattachement ne donne droit a rien : la recompense ambassadeur (le lot
+//   en cours, copie dans le parrainage) suit le premier abonnement paye
+//   confirme puis l'approbation Admin (merchant_referral_engine).
+// - Sans lot en cours valide (merchant_referral_reward.js), le programme est
+//   indisponible : aucun compte cree avec un code, aucun rattachement.
 const crypto = require("crypto");
 const functions = require("firebase-functions");
 const admin = require("firebase-admin");
-const {kRewardAmountCents} = require("./merchant_referral_engine");
+const {readCurrentReward, referralRewardFields} = require("./merchant_referral_reward");
 const {excluded} = require("./prize_integrity");
 const {ensureServerCreatedProfile} = require("./new_account_profile");
 
@@ -95,11 +97,13 @@ async function completeMerchantSignupLink(db, operationRef) {
       return {linked: sameInviter};
     }
     const config = await tx.get(db.doc("app_config/merchant_referral"));
-    if (config.data()?.enabled !== true) {
+    const currentReward = readCurrentReward(config.data());
+    if (config.data()?.enabled !== true || currentReward.status !== "valid") {
       tx.update(operationRef, {status: "completed", outcome: "program_unavailable", completed_at: now});
       return {linked: false};
     }
-    // Memes champs que le rattachement cree par la souscription Stripe.
+    // Memes champs que le rattachement cree par la souscription Stripe ; le
+    // lot en cours est copie dans la meme transaction.
     tx.create(referralRef, {
       merchant_user_id: db.doc(`users/${op.uid}`),
       inviter_user_id: db.doc(op.inviter_path),
@@ -107,7 +111,7 @@ async function completeMerchantSignupLink(db, operationRef) {
       code: op.code,
       source: "merchant_signup",
       status: "linked",
-      reward_amount_cents: kRewardAmountCents,
+      ...referralRewardFields(currentReward.reward),
       linked_at: now,
       first_payment_confirmed_at: null,
       eligible_at: null,
@@ -150,7 +154,7 @@ async function createMerchantAccountWithReferralHandler(data, context) {
     }
   } else {
     const config = await db.doc("app_config/merchant_referral").get();
-    if (config.data()?.enabled !== true) {
+    if (config.data()?.enabled !== true || readCurrentReward(config.data()).status !== "valid") {
       throw new functions.https.HttpsError("failed-precondition", "Programme indisponible.",
         {reason: "program_unavailable"});
     }

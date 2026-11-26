@@ -1,4 +1,5 @@
-// Parrainage commercant (50 EUR en bons cadeaux pour le parrain, jamais en especes).
+// Parrainage commercant (le lot en cours, un bon cadeau pour le parrain,
+// jamais en especes : merchant_referral_reward.js).
 // Programme distinct du parrainage joueur existant (share_promo) : code,
 // recompense et regles anti-fraude propres. La cle d'unicite d'une prime
 // est le COMPTE commercant parraine (doc id = merchantUserId sous
@@ -13,13 +14,14 @@
 const functions = require("firebase-functions");
 const admin = require("firebase-admin");
 const {isTrustedAdmin} = require("./admin_identity");
+const {readCurrentReward, rewardAmountCents} = require("./merchant_referral_reward");
 
 const kFunctionsRegion = "us-central1";
 const kMerchantReferralsCollection = "merchant_referrals";
 const kMerchantReferralCodesCollection = "merchant_referral_codes";
-// Ce montant ne s'applique qu'au passage futur vers `paid`. Les montants
+// Plus de montant fixe : le lot (description, valeur en euros, date limite)
+// est copie dans chaque parrainage au rattachement (reward). Les montants
 // historises dans les parrainages deja payes ne sont jamais modifies.
-const kRewardAmountCents = 5000;
 const kCodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // sans 0/O/1/I ambigus
 const kCodeLength = 8;
 
@@ -54,6 +56,11 @@ async function generateMerchantReferralCodeHandler(data, context) {
   const config = await db.doc("app_config/merchant_referral").get();
   if (config.data()?.enabled !== true) {
     throw new functions.https.HttpsError("failed-precondition", "Le programme de parrainage est temporairement indisponible.");
+  }
+  // Aucun code sans lot en cours valide (existant, date limite non depassee).
+  if (readCurrentReward(config.data()).status !== "valid") {
+    throw new functions.https.HttpsError("failed-precondition",
+      "Le programme de parrainage est temporairement indisponible.", {reason: "reward_unavailable"});
   }
   const inviterRef = db.doc(`users/${context.auth.uid}`);
   const existing = await db.collection(kMerchantReferralCodesCollection)
@@ -188,12 +195,24 @@ async function adminApproveMerchantReferralHandler(data, context) {
         `Ce parrainage n'est pas eligible (statut actuel: ${snap.data().status}).`,
       );
     }
+    // Lot : la copie faite au rattachement, ou, pour un parrainage cree avant
+    // les lots, le montant historise. Sans l'un ni l'autre, rien a approuver.
+    const copy = snap.data().reward;
+    if (!copy && !Number.isInteger(snap.data().reward_amount_cents)) {
+      throw new functions.https.HttpsError("failed-precondition",
+        "Lot non defini pour ce parrainage.", {reason: "reward_missing"});
+    }
+    // Date limite de la copie depassee : jamais un refus (l'Admin a confirme
+    // apres avertissement), seulement tracee dans la decision.
+    const deadlineMs = copy?.prize_usage_deadline?.toMillis?.();
+    const deadlinePassed = Number.isFinite(deadlineMs) && deadlineMs < Date.now();
     tx.update(referralRef, {
       status: "approved",
       admin_decision: {
         decided_by: context.auth.uid,
         decided_at: admin.firestore.FieldValue.serverTimestamp(),
         action: "approved",
+        ...(deadlinePassed ? {reward_deadline_passed: true} : {}),
       },
       updated_at: admin.firestore.FieldValue.serverTimestamp(),
     });
@@ -251,11 +270,21 @@ async function adminMarkMerchantReferralPaidHandler(data, context) {
         `Ce parrainage doit etre approuve avant paiement (statut actuel: ${snap.data().status}).`,
       );
     }
+    // Montant historise : jamais une constante. Calcule depuis la copie du lot
+    // s'il manque ; un parrainage sans lot ni montant n'est jamais verse.
+    const copy = snap.data().reward;
+    const amountCents = Number.isInteger(snap.data().reward_amount_cents) ?
+      snap.data().reward_amount_cents :
+      (copy && Number.isFinite(copy.prize_value) ? rewardAmountCents(copy.prize_value) : null);
+    if (amountCents === null) {
+      throw new functions.https.HttpsError("failed-precondition",
+        "Lot non defini pour ce parrainage.", {reason: "reward_missing"});
+    }
     tx.update(referralRef, {
       status: "paid",
       paid_at: admin.firestore.FieldValue.serverTimestamp(),
       paid_reference: paidReference,
-      reward_amount_cents: snap.data().reward_amount_cents ?? kRewardAmountCents,
+      reward_amount_cents: amountCents,
       updated_at: admin.firestore.FieldValue.serverTimestamp(),
     });
   });
@@ -380,4 +409,3 @@ exports.adminApproveMerchantReferralHandler = adminApproveMerchantReferralHandle
 exports.adminRejectMerchantReferralHandler = adminRejectMerchantReferralHandler;
 exports.adminMarkMerchantReferralPaidHandler = adminMarkMerchantReferralPaidHandler;
 exports.adminSetMerchantCustomOfferHandler = adminSetMerchantCustomOfferHandler;
-exports.kRewardAmountCents = kRewardAmountCents;

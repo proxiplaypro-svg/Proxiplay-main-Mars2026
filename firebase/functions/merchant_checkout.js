@@ -28,7 +28,7 @@ const {
   assertStripePriceMatchesOffer,
   getTaxConfigOrThrow,
 } = require("./merchant_offers");
-const {kRewardAmountCents} = require("./merchant_referral_engine");
+const {readCurrentReward, referralRewardFields} = require("./merchant_referral_reward");
 const {
   assertMerchantCaller,
   assertAllowedReturnUrl,
@@ -175,17 +175,18 @@ async function linkReferral(db, uid, referral) {
     const referralSnap = await tx.get(referralRef);
     const configSnap = await tx.get(db.doc("app_config/merchant_referral"));
     if (!referralSnap.exists) {
-      if (configSnap.data()?.enabled !== true) {
+      const currentReward = readCurrentReward(configSnap.data());
+      if (configSnap.data()?.enabled !== true || currentReward.status !== "valid") {
         throw new functions.https.HttpsError("failed-precondition", "Le programme de parrainage est temporairement indisponible.");
       }
       // Lien parrain <-> commercant immuable : cree ici, jamais ecrase par
-      // un Checkout ulterieur.
+      // un Checkout ulterieur. Le lot en cours y est copie.
       tx.create(referralRef, {
         merchant_user_id: db.doc(`users/${uid}`),
         inviter_user_id: db.doc(referral.inviterUserPath),
         code: referral.code,
         status: "linked",
-        reward_amount_cents: kRewardAmountCents,
+        ...referralRewardFields(currentReward.reward),
         linked_at: admin.firestore.FieldValue.serverTimestamp(),
         first_payment_confirmed_at: null,
         eligible_at: null,

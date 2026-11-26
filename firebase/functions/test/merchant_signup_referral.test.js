@@ -19,8 +19,10 @@ const {
   adminApproveMerchantReferralHandler: approve,
   adminMarkMerchantReferralPaidHandler: markGiftCardsGiven,
   markReferralEligibleOnFirstPayment,
-  kRewardAmountCents,
 } = require('../merchant_referral_engine');
+// Programme ouvert : enabled === true ET un lot en cours valide.
+const kReward = {prize_description: 'Carte cadeau de 50 €', prize_value: 50, version: 1};
+const kOpenConfig = {enabled: true, reward: kReward};
 
 const hash = s => crypto.createHash('sha256').update(s).digest('hex');
 let ip = 0;
@@ -38,7 +40,7 @@ test.beforeEach(async () => {
   assert.ok(r.ok);
   await Promise.all([
     // Programme ouvert seulement si enabled === true (ferme par defaut).
-    db.doc('app_config/merchant_referral').set({enabled: true}),
+    db.doc('app_config/merchant_referral').set(kOpenConfig),
     db.doc('users/admin_uid').set({user_role: 'admin'}),
     db.doc('users/player1').set({user_role: 'joueur'}),
     db.doc('users/shop1').set({user_role: 'commercant'}),
@@ -59,7 +61,9 @@ test('an existing code without kind links the new merchant to its player ambassa
   assert.equal(r.inviter_user_id.path, 'users/player1');
   assert.equal(r.inviter_kind, 'joueur');
   assert.equal(r.source, 'merchant_signup');
-  assert.equal(r.reward_amount_cents, kRewardAmountCents);
+  // Copie du lot en cours, montant historise calcule depuis la valeur en euros.
+  assert.deepEqual(r.reward, kReward);
+  assert.equal(r.reward_amount_cents, 5000);
   assert.equal(r.eligible_at, null);
   // Merchant program only: nothing in the player referral program.
   for (const c of ['referrals', 'referral_reward_pending', 'reward_events']) {
@@ -214,4 +218,38 @@ test('programme ferme par defaut : aucun compte ni rattachement sans enabled ===
     assert.equal((await accountsFor(`${name}@shop.test`)).length, 0, name);
   }
   assert.equal((await db.collection('merchant_referrals').get()).size, 0);
+});
+
+// Lot du parrainage : sans lot en cours valide, le programme est indisponible
+// (aucun compte, aucun rattachement) ; une modification du lot ne touche
+// jamais un parrainage deja rattache.
+test('sans lot valide (absent ou date limite depassee) : program_unavailable, aucun compte', async () => {
+  const past = admin.firestore.Timestamp.fromMillis(Date.now() - 60000);
+  for (const [name, config] of [['nolot', {enabled: true}],
+    ['expired', {enabled: true, reward: {...kReward, prize_usage_deadline: past}}]]) {
+    await db.doc('app_config/merchant_referral').set(config);
+    await assert.rejects(signup(input(name, 'PLAYERA2')),
+      e => e.code === 'failed-precondition' && e.details?.reason === 'program_unavailable', name);
+    assert.equal((await accountsFor(`${name}@shop.test`)).length, 0, name);
+  }
+  assert.equal((await db.collection('merchant_referrals').get()).size, 0);
+});
+
+test('la copie du lot est figee au rattachement : un nouveau lot ne touche que les nouveaux parrainages', async () => {
+  const deadline = admin.firestore.Timestamp.fromMillis(Date.parse('2030-06-30T21:59:59Z'));
+  await db.doc('app_config/merchant_referral').set({enabled: true,
+    reward: {prize_description: 'Carte cadeau de 50 €', prize_value: 50, prize_usage_deadline: deadline, version: 1}});
+  const first = input('first', 'PLAYERA2'); await signup(first);
+  await db.doc('app_config/merchant_referral').set({enabled: true,
+    reward: {prize_description: 'Bon de 30 €', prize_value: 30, version: 2}});
+  const second = input('second', 'PLAYERA2'); await signup(second);
+  const a = await referral(uidOf(first));
+  const b = await referral(uidOf(second));
+  assert.equal(a.reward.prize_description, 'Carte cadeau de 50 €');
+  assert.equal(a.reward.prize_usage_deadline.toMillis(), deadline.toMillis());
+  assert.equal(a.reward.version, 1);
+  assert.equal(a.reward_amount_cents, 5000);
+  assert.equal(b.reward.prize_value, 30);
+  assert.equal(b.reward.prize_usage_deadline, undefined);
+  assert.equal(b.reward_amount_cents, 3000);
 });

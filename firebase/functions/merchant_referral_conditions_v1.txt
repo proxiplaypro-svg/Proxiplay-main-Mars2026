@@ -1,6 +1,6 @@
 Le programme de parrainage ProxiPlay est ouvert aux joueurs et aux commerçants disposant d'un compte ProxiPlay.
 
-Le parrain reçoit 50 € en bons cadeaux utilisables chez les commerçants partenaires de ProxiPlay, sous réserve des conditions suivantes :
+Le parrain reçoit le lot en cours du programme : un bon cadeau décrit dans l'application (description, valeur et, le cas échéant, date limite d'utilisation), utilisable chez les commerçants partenaires de ProxiPlay, sous réserve des conditions suivantes :
 
 - Le commerçant parrainé doit être un nouveau client ProxiPlay.
 - Il doit renseigner le code de parrainage lors de la création de son compte.

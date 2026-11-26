@@ -99,7 +99,7 @@ void main() {
     const text = kEmbeddedMerchantReferralConditionsText;
     for (final expected in [
       'ouvert aux joueurs et aux commerçants',
-      '50 € en bons cadeaux',
+      'le lot en cours du programme : un bon cadeau',
       'nouveau client ProxiPlay',
       'lors de la création de son compte',
       'intégralement réglé son premier abonnement',
@@ -113,6 +113,9 @@ void main() {
     ]) {
       expect(text, contains(expected));
     }
+    // Aucun montant : le lot (valeur incluse) est decrit dans l'application.
+    expect(text, isNot(contains('€')));
+    expect(text, isNot(contains('50')));
     // Points non decides : jamais inventes.
     for (final forbidden in ['validité', 'délai', 'jours', 'mois', 'fraction']) {
       expect(text.toLowerCase(), isNot(contains(forbidden)), reason: forbidden);

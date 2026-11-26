@@ -5,6 +5,8 @@ import '/flutter_flow/flutter_flow_util.dart';
 import '/services/merchant_referral_service.dart';
 import '/services/merchant_referral_actions.dart';
 import '/utils/merchant_referral_utils.dart';
+import '/utils/merchant_referral_reward.dart';
+import '/components/game_prize_deadline_rule.dart';
 import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
@@ -44,6 +46,9 @@ class _ParrainageCommercantPageWidgetState
   String? _loadError;
   bool _isSharing = false;
   bool? _programEnabled;
+  // Lot en cours (app_config/merchant_referral.reward), null si absent,
+  // incomplet ou expire : texte de secours.
+  MerchantReferralReward? _reward;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
       _configSubscription;
 
@@ -59,9 +64,13 @@ class _ParrainageCommercantPageWidgetState
         .snapshots()
         .listen((snapshot) {
       final enabled = snapshot.data()?['enabled'] == true;
+      final reward = readMerchantReferralReward(snapshot.data());
       if (!mounted) return;
       final wasEnabled = _programEnabled;
-      setState(() => _programEnabled = enabled);
+      setState(() {
+        _programEnabled = enabled;
+        _reward = reward;
+      });
       if (enabled && wasEnabled != true) _loadCode();
     }, onError: (_) {
       if (mounted) setState(() => _programEnabled = null);
@@ -166,12 +175,13 @@ class _ParrainageCommercantPageWidgetState
       );
 
   Widget _buildStepsCard(BuildContext context) {
+    final reward = _reward;
     const steps = [
       'Vous recommandez ProxiPlay à un commerçant.',
       'Vous lui transmettez votre code personnel.',
       'Le commerçant renseigne votre code en créant son compte ProxiPlay.',
-      'Lorsqu\'il a réglé son premier abonnement, vous recevez 50 € '
-          'en bons cadeaux après validation.',
+      'Lorsqu\'il a réglé son premier abonnement, vous recevez le lot en '
+          'cours après validation.',
     ];
 
     return _card(
@@ -194,20 +204,42 @@ class _ParrainageCommercantPageWidgetState
                     ),
               ),
               const SizedBox(width: 8.0),
-              Text(
-                '50 € en bons cadeaux',
-                style: GoogleFonts.interTight(
-                  fontWeight: FontWeight.w900,
-                  fontSize: 22.0,
-                  color: accent,
+              if (reward != null && reward.valueText.isNotEmpty)
+                Text(
+                  reward.valueText,
+                  key: const ValueKey('merchant-referral-reward-value'),
+                  style: GoogleFonts.interTight(
+                    fontWeight: FontWeight.w900,
+                    fontSize: 22.0,
+                    color: accent,
+                  ),
                 ),
-              ),
             ],
           ),
           const SizedBox(height: 4.0),
+          // Lot en cours : description, ou texte de secours sans lot valide.
           Text(
-            'Recevez 50 € en bons cadeaux lorsque le commerçant a réglé son '
-            'premier abonnement et que le parrainage est validé.',
+            reward?.description ?? kMerchantReferralRewardFallback,
+            key: const ValueKey('merchant-referral-reward-description'),
+            style: GoogleFonts.inter(
+              fontWeight: FontWeight.w700,
+              fontSize: 15.0,
+              color: accent,
+            ),
+          ),
+          if (reward?.deadline != null) ...[
+            const SizedBox(height: 6.0),
+            // Meme mention que les autres lots (« Lot à retirer ou utiliser
+            // avant le ... ») ; rien sans date limite.
+            GamePrizeDeadlineRule(
+              deadline: reward!.deadline,
+              style: GoogleFonts.inter(fontSize: 13.0, color: muted),
+            ),
+          ],
+          const SizedBox(height: 4.0),
+          Text(
+            'Recevez ce lot lorsque le commerçant a réglé son premier '
+            'abonnement et que le parrainage est validé.',
             style: FlutterFlowTheme.of(context).bodyMedium.override(
                   font: GoogleFonts.inter(fontWeight: FontWeight.w400),
                   fontSize: 14.0,

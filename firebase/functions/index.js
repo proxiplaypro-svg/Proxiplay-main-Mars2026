@@ -7,6 +7,7 @@ admin.initializeApp();
 exports.setMarketingConsent = require('./marketing_consent').setMarketingConsent;
 exports.adminCorrectPlayerBirthday = require('./player_birthday_correction').adminCorrectPlayerBirthday;
 exports.adminPublishMerchantReferralConditions = require('./merchant_referral_conditions').adminPublishMerchantReferralConditions;
+exports.adminSetMerchantReferralReward = require('./merchant_referral_reward').adminSetMerchantReferralReward;
 exports.adminDeletePlayerAccount = require('./admin_player_deletion').adminDeletePlayerAccount;
 exports.notifyPartnerPrize = require('./partner_prize_delivery').notifyPartnerPrize;
 exports.deliverPartnerPrizeDigests = require('./partner_prize_delivery').deliverPartnerPrizeDigests;

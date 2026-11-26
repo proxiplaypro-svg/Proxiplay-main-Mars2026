@@ -15,6 +15,8 @@ import '/components/referral_ticket_congrats_dialog.dart';
 import '/components/bonus_reserve_announcement_dialog.dart';
 import '/utils/bonus_reserve_announcement.dart';
 import '/utils/referral_bonus_notice.dart';
+import '/utils/merchant_referral_reward.dart';
+import '/components/game_prize_deadline_rule.dart';
 import '/flutter_flow/app_styles.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
@@ -108,8 +110,9 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
   // Bloc "Parrainer un commercant" (bas de Home), pilotable sans release
   // depuis app_config/merchant_referral.enabled -- meme logique fail-closed
   // que le bonus de parrainage joueur ci-dessus (voir
-  // merchant_referral_banner_logic.dart).
-  late Future<bool?> _merchantReferralEnabledFuture;
+  // merchant_referral_banner_logic.dart). Le meme document donne le lot en
+  // cours (reward), affiche dans le bloc sans nouvelle version de l'app.
+  late Future<Map<String, dynamic>?> _merchantReferralConfigFuture;
   // Bandeau publicitaire Home (apres "JEUX A LA UNE"), meme doctrine
   // fail-closed, config dans ads/home_banner (systeme publicitaire vendu
   // en direct, pas AdMob -- voir ad_system_utils.dart).
@@ -211,7 +214,7 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
         .limit(1)
         .snapshots();
     _sharePromoFuture = _loadSharePromoState();
-    _merchantReferralEnabledFuture = _loadMerchantReferralEnabled();
+    _merchantReferralConfigFuture = _loadMerchantReferralConfig();
     _adHomeBannerFuture = _loadAdHomeBannerConfig();
     _adHomeReferralBannerFuture = _loadAdHomeReferralBannerConfig();
     _monthlyChallengeFuture = _loadMonthlyChallengeState();
@@ -996,12 +999,12 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     });
   }
 
-  Future<bool?> _loadMerchantReferralEnabled() async {
+  Future<Map<String, dynamic>?> _loadMerchantReferralConfig() async {
     try {
       final snapshot = await FirebaseFirestore.instance
           .doc('app_config/merchant_referral')
           .get();
-      return snapshot.data()?['enabled'] as bool?;
+      return snapshot.data();
     } catch (_) {
       return null;
     }
@@ -1867,22 +1870,25 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
   // confirme a true par le serveur (config pas chargee, en cours de
   // chargement ou erreur -> masque, sans espace reserve).
   Widget _buildMerchantReferralZone(BuildContext context) {
-    return FutureBuilder<bool?>(
-      future: _merchantReferralEnabledFuture,
+    return FutureBuilder<Map<String, dynamic>?>(
+      future: _merchantReferralConfigFuture,
       builder: (context, snapshot) {
-        if (!shouldShowMerchantReferralBanner(snapshot.data)) {
+        final enabled = snapshot.data?['enabled'];
+        if (!shouldShowMerchantReferralBanner(enabled is bool ? enabled : null)) {
           return const SizedBox.shrink();
         }
 
         return Padding(
           padding: const EdgeInsets.only(top: 24.0),
-          child: _buildMerchantReferralCard(context),
+          child: _buildMerchantReferralCard(
+              context, readMerchantReferralReward(snapshot.data)),
         );
       },
     );
   }
 
-  Widget _buildMerchantReferralCard(BuildContext context) {
+  Widget _buildMerchantReferralCard(
+      BuildContext context, MerchantReferralReward? reward) {
     const navy = Color(0xFF2C2F5B);
     const cardBackground = Color(0xFFFAFBFF);
     const secondaryText = Color(0xFF667085);
@@ -1892,8 +1898,9 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     return Semantics(
       container: true,
       button: true,
-      label:
-          'Parrainez un commerçant et recevez 50 euros en bons cadeaux après son premier abonnement réglé et la validation du parrainage.',
+      label: 'Parrainez un commerçant et recevez le lot en cours, '
+          '${merchantReferralRewardHeadline(reward)}, après son premier '
+          'abonnement réglé et la validation du parrainage.',
       child: Material(
         color: Colors.transparent,
         child: Ink(
@@ -1944,12 +1951,25 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                           Text.rich(
                             TextSpan(
                               children: [
+                                // Lot en cours : valeur puis description,
+                                // ou texte de secours si aucun lot valide.
+                                if (reward != null &&
+                                    reward.valueText.isNotEmpty)
+                                  TextSpan(
+                                    text: '${reward.valueText} ',
+                                    style: GoogleFonts.interTight(
+                                      color: raspberry,
+                                      fontSize: 19.0,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
                                 TextSpan(
-                                  text: '50 € en bons cadeaux',
+                                  text: reward?.description ??
+                                      kMerchantReferralRewardFallback,
                                   style: GoogleFonts.interTight(
                                     color: raspberry,
-                                    fontSize: 19.0,
-                                    fontWeight: FontWeight.w800,
+                                    fontSize: 15.0,
+                                    fontWeight: FontWeight.w700,
                                   ),
                                 ),
                                 const TextSpan(
@@ -1968,6 +1988,16 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                               fontStyle: theme.bodyMedium.fontStyle,
                             ),
                           ),
+                          // Meme mention que les autres lots, seulement si
+                          // le lot a une date limite d'utilisation.
+                          if (reward?.deadline != null) ...[
+                            const SizedBox(height: 6.0),
+                            GamePrizeDeadlineRule(
+                              deadline: reward!.deadline,
+                              style: GoogleFonts.inter(
+                                  fontSize: 12.5, color: secondaryText),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -2308,7 +2338,7 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     // active in the background.
     await _model.cancelHomeGamePagingSubscriptions();
     _sharePromoFuture = _loadSharePromoState();
-    _merchantReferralEnabledFuture = _loadMerchantReferralEnabled();
+    _merchantReferralConfigFuture = _loadMerchantReferralConfig();
     _adHomeBannerFuture = _loadAdHomeBannerConfig();
     _adHomeReferralBannerFuture = _loadAdHomeReferralBannerConfig();
     // Vider les caches d'enseignes pour forcer le rechargement des données fraîches.

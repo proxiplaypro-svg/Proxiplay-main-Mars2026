@@ -16,7 +16,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 
 const String kMerchantReferralConditionsFormat = 'plain_v1';
 
-/// Copie integree a l'app (version 1 validee le 10/11/2026), affichee
+/// Copie integree a l'app (version 1 validee le 10/11/2026, sans montant
+/// depuis le lot modifiable par l'Admin : a faire relire), affichee
 /// seulement en secours et toujours signalee comme telle. Identique a
 /// firebase/functions/merchant_referral_conditions_v1.txt (test croise).
 const String kEmbeddedMerchantReferralConditionsTitle =
@@ -24,7 +25,7 @@ const String kEmbeddedMerchantReferralConditionsTitle =
 const String kEmbeddedMerchantReferralConditionsText =
     "Le programme de parrainage ProxiPlay est ouvert aux joueurs et aux commerçants disposant d'un compte ProxiPlay.\n"
     '\n'
-    'Le parrain reçoit 50 € en bons cadeaux utilisables chez les commerçants partenaires de ProxiPlay, sous réserve des conditions suivantes :\n'
+    "Le parrain reçoit le lot en cours du programme : un bon cadeau décrit dans l'application (description, valeur et, le cas échéant, date limite d'utilisation), utilisable chez les commerçants partenaires de ProxiPlay, sous réserve des conditions suivantes :\n"
     '\n'
     '- Le commerçant parrainé doit être un nouveau client ProxiPlay.\n'
     '- Il doit renseigner le code de parrainage lors de la création de son compte.\n'

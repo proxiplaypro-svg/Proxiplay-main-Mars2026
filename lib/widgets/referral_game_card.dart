@@ -7,6 +7,7 @@ import '/flutter_flow/app_styles.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/index.dart';
+import '/utils/prize_value_format.dart';
 import '/widgets/proxiplay_network_image.dart';
 
 /// Carte du jeu de parrainage actif (rubrique "LE JEU DU PARRAINAGE" de
@@ -37,21 +38,9 @@ class ReferralGameCard extends StatelessWidget {
   final String? winnerLabel;
 
   String _prizeBadgeText(Map<String, dynamic> gameData) {
-    final rawValue = gameData['prize_value'] ?? gameData['prizeValue'];
-    final prizeValue = rawValue is num
-        ? rawValue.toDouble()
-        : double.tryParse(rawValue?.toString().replaceAll(',', '.') ?? '');
-
-    if (prizeValue != null && prizeValue > 0) {
-      final decimals = prizeValue == prizeValue.roundToDouble()
-          ? ''
-          : prizeValue.toStringAsFixed(2).split('.').last.replaceFirst(
-                RegExp(r'0+$'),
-                '',
-              );
-      final euros = prizeValue.truncate();
-      return decimals.isEmpty ? '$euros \u20AC' : '$euros,$decimals \u20AC';
-    }
+    final valueText =
+        formatEuroPrizeValue(gameData['prize_value'] ?? gameData['prizeValue']);
+    if (valueText.isNotEmpty) return valueText;
 
     final description = (gameData['prize_description'] as String?)?.trim();
     return description?.isNotEmpty == true ? description! : 'Lot \u00E0 gagner';

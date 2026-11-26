@@ -89,8 +89,10 @@ async function clearCollections() {
 
 test.beforeEach(async () => {
   await clearCollections();
-  // Programme ouvert seulement si enabled === true (ferme par defaut).
-  await db.doc('app_config/merchant_referral').set({enabled: true});
+  // Programme ouvert seulement si enabled === true (ferme par defaut) et
+  // avec un lot en cours valide.
+  await db.doc('app_config/merchant_referral').set({enabled: true,
+    reward: {prize_description: 'Carte cadeau de 50 €', prize_value: 50, version: 1}});
   await db.doc('users/merchant').set({user_role: 'commercant', email: 'merchant@example.test', account_status: 'approved'});
   process.env.STRIPE_TAX_MODE = 'tax_rate';
 });
@@ -328,6 +330,8 @@ test('a valid referral code links the referral exactly once; a second checkout c
   const referralSnap = await db.doc('merchant_referrals/merchant').get();
   assert.equal(referralSnap.data().status, 'linked');
   assert.equal(referralSnap.data().reward_amount_cents, 5000);
+  assert.equal(referralSnap.data().reward.prize_description, 'Carte cadeau de 50 €');
+  assert.equal(referralSnap.data().reward.version, 1);
   assert.equal(referralSnap.data().inviter_user_id.path, 'users/inviter_a');
 
   await assert.rejects(

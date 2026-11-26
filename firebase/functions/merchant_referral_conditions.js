@@ -38,8 +38,9 @@ const kReasonMinLength = 5;
 const kReasonMaxLength = 200;
 
 const kDefaultConditionsTitle = "Conditions du programme de parrainage commerçant";
-// Texte initial (version 1), valide le 10/11/2026. La meme copie est
-// integree a l'app comme secours signale (test croise).
+// Texte initial (version 1), valide le 10/11/2026, sans montant depuis le
+// lot modifiable par l'Admin (merchant_referral_reward.js) : a faire relire.
+// La meme copie est integree a l'app comme secours signale (test croise).
 const kInitialConditionsText = fs.readFileSync(
   path.join(__dirname, "merchant_referral_conditions_v1.txt"), "utf8",
 ).replace(/\r\n/g, "\n").trim();
