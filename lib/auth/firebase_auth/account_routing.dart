@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 
@@ -6,8 +8,9 @@ import '/app_state.dart';
 import '/backend/backend.dart';
 import '/backend/schema/enums/enums.dart';
 import '/auth/user_profile/user_profile_completion.dart';
-import '/utils/merchant_cgv.dart'
-    show MerchantCgvStatusLoader, fetchMerchantCgvStatus;
+import '/utils/merchant_cgv.dart' show MerchantCgvStatusLoader;
+import '/utils/merchant_cgv_background.dart'
+    show flushPendingMerchantCgvAcceptance, loadMerchantCgvStatusForRouting;
 import 'account_routing_logic.dart';
 export 'account_routing_logic.dart' show AuthenticatedHomeTarget;
 
@@ -309,6 +312,7 @@ Future<AuthenticatedHomeResolution> resolveAuthenticatedHome({
   bool preferServer = false,
   bool allowRepair = true,
   MerchantCgvStatusLoader? merchantCgvStatusLoader,
+  Future<void> Function(String uid)? merchantCgvPendingFlusher,
 }) async {
   final firebaseUser = FirebaseAuth.instance.currentUser;
   if (isGuestOrAnonymous) {
@@ -412,14 +416,25 @@ Future<AuthenticatedHomeResolution> resolveAuthenticatedHome({
     playerSignals: playerSignals,
     accountStatus: accountStatus,
   );
+  // CGV commerçant : une acceptation cochée à l'inscription mais pas
+  // enregistrée est renvoyée en arrière-plan, sans être attendue.
+  if (effectiveRole == Roles.commercant) {
+    unawaited((merchantCgvPendingFlusher ?? flushPendingMerchantCgvAcceptance)(
+            firebaseUser.uid)
+        .catchError((Object error) {
+      debugPrint('[AccountRouting][$source] cgv_pending_flush_failed '
+          '${error.runtimeType}');
+    }));
+  }
   // CGV commerçant : prioritaire sur l'espace commerçant, l'attente de
   // validation, le refus et le rappel de completion de profil ci-dessous.
-  // L'état de l'écran (interrupteur et version en vigueur) n'est demandé au
-  // serveur que pour un commerçant concerné ; toute erreur = écran fermé.
+  // L'état de l'écran vient du cache local (MerchantCgvStatusProvider) :
+  // aucun délai si l'écran est fermé ou inconnu, 2 s au plus sinon ; toute
+  // erreur = écran fermé.
   if (merchantCgvRequirementMayApply(
       target: target, effectiveRole: effectiveRole)) {
-    final cgvStatus =
-        await (merchantCgvStatusLoader ?? fetchMerchantCgvStatus)();
+    final cgvStatus = await (merchantCgvStatusLoader ??
+        loadMerchantCgvStatusForRouting)();
     target = applyMerchantCgvRequirement(
       target: target,
       effectiveRole: effectiveRole,

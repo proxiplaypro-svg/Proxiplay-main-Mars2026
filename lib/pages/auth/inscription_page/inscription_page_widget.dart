@@ -14,6 +14,8 @@ import '/services/merchant_referral_service.dart';
 import '/services/share_promo_service.dart';
 import '/services/referral_signup_error.dart';
 import '/utils/merchant_cgv.dart';
+import '/utils/merchant_cgv_background.dart'
+    show recordMerchantCgvAcceptanceAtSignup;
 import '/utils/merchant_referral_utils.dart';
 import '/utils/referral_link_logic.dart';
 import '/components/signup_progress_indicator.dart';
@@ -3334,16 +3336,10 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                               // CGV commerçant : la case a été cochée, le
                                                               // serveur enregistre l'acceptation. Un échec
                                                               // (réseau...) ne bloque pas l'inscription :
-                                                              // l'écran CGV la redemandera à la connexion.
-                                                              try {
-                                                                await recordMerchantCgvAcceptance(
-                                                                    MerchantCgvSource
-                                                                        .signup);
-                                                              } catch (error) {
-                                                                debugPrint(
-                                                                  '[MerchantCgv][Signup] record failed: ${error.runtimeType}',
-                                                                );
-                                                              }
+                                                              // l'acceptation est mise en attente et
+                                                              // renvoyée aux lancements suivants.
+                                                              await recordMerchantCgvAcceptanceAtSignup(
+                                                                  uid: user.uid ?? '');
 
                                                               // A merchant account never triggers the player
                                                               // referral program (share_promo).

@@ -32,16 +32,25 @@ FirebaseFunctions _functions(FirebaseFunctions? functions) =>
 /// users/{uid}.cgv_accepted_version et la trace pour l'admin. La version
 /// envoyée est celle dont l'app affiche le texte : le serveur refuse si elle
 /// diffère de la version en vigueur (app_config/merchant_contracts.cgv).
+///
+/// [version] : version affichée (par défaut [kMerchantCgvVersion]).
+/// [clientAcceptedAtMs] et [attempt] : renseignés quand une acceptation en
+/// attente est renvoyée (voir MerchantCgvPendingQueue).
 Future<void> recordMerchantCgvAcceptance(
   MerchantCgvSource source, {
   FirebaseFunctions? functions,
+  String version = kMerchantCgvVersion,
+  int? clientAcceptedAtMs,
+  int? attempt,
 }) async {
   await _functions(functions)
       .httpsCallable('recordMerchantCgvAcceptance')
       .call(<String, dynamic>{
     'accepted': true,
     'source': source.name,
-    'version': kMerchantCgvVersion,
+    'version': version,
+    if (clientAcceptedAtMs != null) 'clientAcceptedAtMs': clientAcceptedAtMs,
+    if (attempt != null) 'attempt': attempt,
   });
 }
 
@@ -61,26 +70,44 @@ class MerchantCgvStatus {
   final String currentVersion;
 }
 
+/// État utilisé par le routage (voir MerchantCgvStatusProvider).
 typedef MerchantCgvStatusLoader = Future<MerchantCgvStatus> Function();
 
-/// Lit l'état de l'écran CGV (callable getMerchantCgvStatus). Fonction
-/// absente, erreur, réponse invalide ou délai dépassé : écran fermé, pour
-/// qu'un commerçant ne soit jamais bloqué par une panne serveur.
-Future<MerchantCgvStatus> fetchMerchantCgvStatus({
-  FirebaseFunctions? functions,
+/// Appel brut de getMerchantCgvStatus, renvoyant la donnée de la réponse ;
+/// injectable pour les tests.
+typedef MerchantCgvStatusCall = Future<Object?> Function();
+
+Future<Object?> _defaultStatusCall() async {
+  final result = await _functions(null)
+      .httpsCallable('getMerchantCgvStatus')
+      .call<dynamic>();
+  return result.data;
+}
+
+/// Lit l'état de l'écran CGV (callable getMerchantCgvStatus).
+/// Renvoie null si l'appel échoue (fonction absente, erreur, délai
+/// dépassé) : un échec n'est pas un état, il n'est jamais mis en cache. Une
+/// réponse reçue mais inattendue donne l'écran fermé.
+Future<MerchantCgvStatus?> fetchMerchantCgvStatusOrNull({
+  MerchantCgvStatusCall? call,
   Duration timeout = const Duration(seconds: 8),
 }) async {
   try {
-    final result = await _functions(functions)
-        .httpsCallable('getMerchantCgvStatus')
-        .call<dynamic>()
-        .timeout(timeout);
-    return parseMerchantCgvStatus(result.data);
+    final data = await (call ?? _defaultStatusCall)().timeout(timeout);
+    return parseMerchantCgvStatus(data);
   } catch (error) {
-    debugPrint('[MerchantCgv][Status] closed: ${error.runtimeType}');
-    return MerchantCgvStatus.closed;
+    debugPrint('[MerchantCgv][Status] unavailable: ${error.runtimeType}');
+    return null;
   }
 }
+
+/// Comme [fetchMerchantCgvStatusOrNull], avec l'écran fermé en cas d'échec.
+Future<MerchantCgvStatus> fetchMerchantCgvStatus({
+  MerchantCgvStatusCall? call,
+  Duration timeout = const Duration(seconds: 8),
+}) async =>
+    await fetchMerchantCgvStatusOrNull(call: call, timeout: timeout) ??
+    MerchantCgvStatus.closed;
 
 /// Réponse de getMerchantCgvStatus ; toute forme inattendue = écran fermé.
 MerchantCgvStatus parseMerchantCgvStatus(Object? data) {

@@ -26,6 +26,9 @@ import 'package:proxi_play/pages/auth/inscription_page/inscription_page_widget.d
 import 'package:proxi_play/pages/auth/login_page/login_page_widget.dart';
 import 'package:proxi_play/pages/auth/merchant_cgv_page/merchant_cgv_page_widget.dart';
 import 'package:proxi_play/index.dart' show LegalPageWidget;
+import 'package:proxi_play/auth/firebase_auth/account_routing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'dart:async';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:proxi_play/utils/merchant_cgv.dart';
 import 'package:url_launcher_platform_interface/link.dart';
@@ -121,6 +124,37 @@ class _AuthStore extends auth_platform.FirebaseAuthPlatform {
     String? languageCode,
   }) =>
       this;
+}
+
+class _FakeMultiFactor extends auth_platform.MultiFactorPlatform {
+  _FakeMultiFactor(super.auth);
+}
+
+/// Utilisateur connecté (non anonyme), avec les claims donnés.
+class _FakeUser extends auth_platform.UserPlatform {
+  _FakeUser(auth_platform.FirebaseAuthPlatform auth, String uid,
+      {this.claims = const <String, Object?>{}})
+      : super(
+          auth,
+          _FakeMultiFactor(auth),
+          auth_platform.InternalUserDetails(
+            userInfo: auth_platform.InternalUserInfo(
+              uid: uid,
+              email: '$uid@example.test',
+              isAnonymous: false,
+              isEmailVerified: true,
+            ),
+            providerData: const [],
+          ),
+        );
+
+  final Map<String, Object?> claims;
+
+  @override
+  Future<auth_platform.IdTokenResult> getIdTokenResult(bool forceRefresh) async =>
+      // ignore: invalid_use_of_protected_member
+      auth_platform.IdTokenResult(
+          auth_platform.InternalIdTokenResult(claims: claims));
 }
 
 class _FontManifest extends Fake implements AssetManifest {
@@ -426,6 +460,117 @@ void main() {
     // Not asked nor recalled in the e-mail form; kept for the signup.
     expect(find.textContaining('parrainage'), findsNothing);
     expect(FFAppState().pendingReferralCode, 'TYPEDCODE');
+  });
+
+  group('resolveAuthenticatedHome et CGV commerçant', () {
+    const uid = 'routing_uid';
+    late int loads;
+    late List<String> flushed;
+
+    void signIn(Map<String, dynamic> doc, {Map<String, Object?> claims = const {}}) {
+      store.data['users/$uid'] = {'uid': uid, ...doc};
+      auth.currentUser = _FakeUser(auth, uid, claims: claims);
+      // Pas de rappel de complétion de profil : seul l'effet CGV est observé.
+      FFAppState().dismissProfileCompletionPromptForUid(uid);
+    }
+
+    Future<AuthenticatedHomeResolution> resolve(MerchantCgvStatus status,
+        {Duration delay = Duration.zero}) {
+      return resolveAuthenticatedHome(
+        source: 'test',
+        allowRepair: false,
+        merchantCgvStatusLoader: () async {
+          loads++;
+          await Future<void>.delayed(delay);
+          return status;
+        },
+        merchantCgvPendingFlusher: (value) async => flushed.add(value),
+      );
+    }
+
+    setUp(() {
+      loads = 0;
+      flushed = [];
+    });
+
+    const open = MerchantCgvStatus(gateEnabled: true, currentVersion: '2.1');
+    const closed = MerchantCgvStatus(gateEnabled: false, currentVersion: '2.1');
+
+    test('commerçant validé, écran fermé : espace commerçant, renvoi en attente déclenché', () async {
+      signIn({'user_role': 'commercant', 'account_status': 'approved'});
+      final resolution = await resolve(closed);
+      expect(resolution.target, AuthenticatedHomeTarget.commercantHome);
+      expect(loads, 1);
+      expect(flushed, [uid]);
+    });
+
+    test('commerçant sans acceptation, écran ouvert : écran CGV', () async {
+      signIn({'user_role': 'commercant', 'account_status': 'approved'});
+      expect((await resolve(open)).target, AuthenticatedHomeTarget.merchantCgvRequired);
+    });
+
+    test('commerçant ayant accepté la version en vigueur : espace commerçant', () async {
+      signIn({
+        'user_role': 'commercant',
+        'account_status': 'approved',
+        'cgv_accepted_version': '2.1',
+      });
+      expect((await resolve(open)).target, AuthenticatedHomeTarget.commercantHome);
+    });
+
+    test('commerçant ayant accepté une autre version : écran CGV', () async {
+      signIn({
+        'user_role': 'commercant',
+        'account_status': 'pendingValidation',
+        'cgv_accepted_version': '2.0',
+      });
+      expect((await resolve(open)).target, AuthenticatedHomeTarget.merchantCgvRequired);
+    });
+
+    test('rôle par un autre champ (userRole) : traité comme commerçant, comme côté serveur', () async {
+      signIn({'userRole': 'commercant', 'account_status': 'approved'});
+      expect((await resolve(open)).target, AuthenticatedHomeTarget.merchantCgvRequired);
+    });
+
+    test('claim commerçant sur une fiche joueur : pas de CGV (les claims ne décident pas)', () async {
+      signIn({'user_role': 'joueur'}, claims: {'user_role': 'commercant'});
+      final resolution = await resolve(open);
+      expect(resolution.target, isNot(AuthenticatedHomeTarget.merchantCgvRequired));
+      expect(loads, 0);
+      expect(flushed, isEmpty);
+    });
+
+    test('joueur : aucun appel, aucun renvoi', () async {
+      signIn({'user_role': 'joueur'});
+      await resolve(open);
+      expect(loads, 0);
+      expect(flushed, isEmpty);
+    });
+
+    test('le renvoi en attente n\'est pas attendu par le routage', () async {
+      signIn({'user_role': 'commercant', 'account_status': 'approved'});
+      final never = Completer<void>();
+      final resolution = await resolveAuthenticatedHome(
+        source: 'test',
+        allowRepair: false,
+        merchantCgvStatusLoader: () async => closed,
+        merchantCgvPendingFlusher: (_) => never.future,
+      );
+      expect(resolution.target, AuthenticatedHomeTarget.commercantHome);
+    });
+
+    test('chargeur par défaut, aucun état en cache : aucun délai, écran fermé', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      signIn({'user_role': 'commercant', 'account_status': 'approved'});
+      final watch = Stopwatch()..start();
+      final resolution = await resolveAuthenticatedHome(
+        source: 'test',
+        allowRepair: false,
+        merchantCgvPendingFlusher: (_) async {},
+      );
+      expect(resolution.target, AuthenticatedHomeTarget.commercantHome);
+      expect(watch.elapsed, lessThan(const Duration(seconds: 1)));
+    });
   });
 
   group('CGV commerçant', () {
