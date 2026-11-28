@@ -152,8 +152,10 @@ test('commerçant : fiche et trace history/2.1 écrites avec l’heure serveur e
   const trace = history.docs[0].data();
   assert.deepEqual(Object.keys(trace).sort(), [
     'accepted_at', 'cgv_effective_date', 'cgv_sha256', 'cgv_storage_path', 'cgv_url', 'cgv_version',
-    'checkbox_text', 'email', 'source', 'uid', 'user_agent',
+    'checkbox_text', 'client_accepted_at', 'delivery_attempt', 'email', 'source', 'uid', 'user_agent',
   ]);
+  assert.equal(trace.client_accepted_at, null);
+  assert.equal(trace.delivery_attempt, 1);
   assert.equal(trace.uid, uid);
   assert.equal(trace.email, email);
   assert.equal(trace.cgv_version, '2.1');
@@ -210,6 +212,97 @@ test('aucune adresse IP enregistrée', async () => {
   await callable.run(accept('login'), {auth: {uid}, rawRequest: {ip: '203.0.113.7', headers: {'user-agent': 'UA', 'x-forwarded-for': '203.0.113.7'}}});
   const trace = JSON.stringify((await db.doc(`merchant_cgv_acceptances/${uid}/history/2.1`).get()).data());
   assert.equal(trace.includes('203.0.113.7'), false);
+});
+
+async function createAccountWith(fields) {
+  sequence += 1;
+  const uid = `cgv_role_${Date.now()}_${sequence}`;
+  await admin.auth().createUser({uid, email: `${uid}@example.test`});
+  await db.doc(`users/${uid}`).set({uid, ...fields});
+  return uid;
+}
+
+test('rôle lu comme l’app : premier champ non vide, alias', async () => {
+  for (const fields of [{userRole: 'commercant'}, {role: 'Merchant'}, {user_role: ' ', user_type: 'pro'},
+    {accountType: 'professional'}]) {
+    const uid = await createAccountWith(fields);
+    assert.equal((await call(accept(), uid)).accepted, true, JSON.stringify(fields));
+  }
+  for (const fields of [{user_role: 'joueur', userRole: 'commercant'}, {userRole: 'admin'}, {isProfessional: true},
+    {user_role: 'inconnu', userRole: 'commercant'}, {}]) {
+    const uid = await createAccountWith(fields);
+    await expectHttpsError(call(accept(), uid), 'permission-denied');
+    assert.equal((await historyOf(uid)).size, 0, JSON.stringify(fields));
+  }
+});
+
+test('parité avec l’app : mêmes champs, même ordre, mêmes alias commerçant', () => {
+  const dart = fs.readFileSync(
+    path.resolve(__dirname, '../../../lib/auth/firebase_auth/account_routing.dart'), 'utf8');
+  const candidate = dart.match(/dynamic _firstRoleCandidate[\s\S]*?<String>\[([\s\S]*?)\]/);
+  assert.ok(candidate, '_firstRoleCandidate introuvable');
+  const fields = [...candidate[1].matchAll(/'([^']+)'/g)].map(match => match[1]);
+  assert.deepEqual(fields, _testHelpers.kRoleFields);
+  const normalize = dart.match(/Roles\? _normalizeRoleValue[\s\S]*?\r?\n}\r?\n/);
+  assert.ok(normalize, '_normalizeRoleValue introuvable');
+  const aliasesFor = role => {
+    const block = normalize[0].match(new RegExp(`((?:\\s*case '[^']+':)+)\\s*return Roles\\.${role};`));
+    return [...block[1].matchAll(/'([^']+)'/g)].map(match => match[1]).sort();
+  };
+  const serverAliases = role => Object.entries(_testHelpers.kRoleAliases)
+    .filter(([, value]) => value === role).map(([key]) => key).sort();
+  for (const role of ['joueur', 'commercant', 'admin']) {
+    assert.deepEqual(aliasesFor(role), serverAliases(role), role);
+  }
+});
+
+test('acceptation renvoyée : heure de l’appareil et numéro d’essai enregistrés, bornés', async () => {
+  const {uid} = await createAccount('commercant');
+  const clickedAt = Date.now() - 2 * 24 * 60 * 60 * 1000;
+  await call({...accept(), clientAcceptedAtMs: clickedAt, attempt: 3}, uid);
+  const trace = (await db.doc(`merchant_cgv_acceptances/${uid}/history/2.1`).get()).data();
+  assert.equal(trace.client_accepted_at.toMillis(), clickedAt);
+  assert.equal(trace.delivery_attempt, 3);
+  assert.equal(trace.source, 'signup');
+
+  for (const [clientAcceptedAtMs, attempt] of [
+    [Date.now() + 60 * 60 * 1000, 0], [Date.now() - 40 * 24 * 60 * 60 * 1000, 1000], ['hier', 2.5],
+  ]) {
+    const other = (await createAccount('commercant')).uid;
+    await call({...accept(), clientAcceptedAtMs, attempt}, other);
+    const saved = (await db.doc(`merchant_cgv_acceptances/${other}/history/2.1`).get()).data();
+    assert.equal(saved.client_accepted_at, null);
+    assert.equal(saved.delivery_attempt, 1);
+  }
+});
+
+test('journal serveur : acceptation et refus, sans e-mail ni user-agent', async () => {
+  const functions = require('firebase-functions');
+  const logs = [];
+  const {info, warn} = functions.logger;
+  functions.logger.info = (message, payload) => logs.push({level: 'info', message, payload});
+  functions.logger.warn = (message, payload) => logs.push({level: 'warn', message, payload});
+  try {
+    const {uid, email} = await createAccount('commercant');
+    await call({...accept(), attempt: 2}, uid, 'UA-secret');
+    await assert.rejects(call(accept('login', '2.0'), uid));
+    const player = (await createAccount('joueur')).uid;
+    await assert.rejects(call(accept(), player));
+    assert.deepEqual(logs.map(entry => [entry.level, entry.message]), [
+      ['info', 'MERCHANT_CGV_ACCEPTANCE_RECORDED'],
+      ['warn', 'MERCHANT_CGV_ACCEPTANCE_REJECTED'],
+      ['warn', 'MERCHANT_CGV_ACCEPTANCE_REJECTED'],
+    ]);
+    assert.deepEqual(logs[0].payload, {uid, version: '2.1', source: 'signup', deliveryAttempt: 2, repaired: false});
+    assert.equal(logs[1].payload.reason, 'cgv_version_mismatch');
+    assert.equal(logs[2].payload.code, 'permission-denied');
+    const serialized = JSON.stringify(logs);
+    assert.equal(serialized.includes(email), false);
+    assert.equal(serialized.includes('UA-secret'), false);
+  } finally {
+    functions.logger.info = info;
+    functions.logger.warn = warn;
+  }
 });
 
 test('getMerchantCgvStatus : connexion requise', async () => {

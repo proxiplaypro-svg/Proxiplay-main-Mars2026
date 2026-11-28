@@ -36,6 +36,47 @@ const kGateConfigPath = 'app_config/merchant_cgv_gate';
 const kSources = ['signup', 'login'];
 const kUserAgentMaxLength = 300;
 
+// Acceptation renvoyée par l'app après un échec (file d'attente locale) :
+// heure de la case cochée sur l'appareil, conservée à titre indicatif
+// seulement (horloge non fiable), et numéro d'essai.
+const kClientAcceptedAtMaxAgeMs = 30 * 24 * 60 * 60 * 1000;
+const kClientAcceptedAtMaxSkewMs = 5 * 60 * 1000;
+const kMaxDeliveryAttempt = 100;
+
+// Rôle d'une fiche users/{uid}, lu exactement comme l'app
+// (lib/auth/firebase_auth/account_routing.dart, _firstRoleCandidate et
+// _normalizeRoleValue ; test de parité dédié) : premier champ non vide dans
+// cet ordre, puis alias. Les claims du jeton ne décident pas du rôle dans
+// l'app (simples indices de routage) : ils ne sont pas lus ici non plus.
+const kRoleFields = ['user_role', 'userRole', 'role', 'user_type', 'accountType'];
+const kRoleAliases = {
+  joueur: 'joueur', player: 'joueur', participant: 'joueur',
+  commercant: 'commercant', merchant: 'commercant', professional: 'commercant', pro: 'commercant',
+  admin: 'admin',
+};
+
+function resolveDocumentRole(userData) {
+  const data = userData || {};
+  for (const field of kRoleFields) {
+    const value = data[field];
+    if (typeof value === 'string' && value.trim()) {
+      return kRoleAliases[value.trim().toLowerCase()] || null;
+    }
+  }
+  return null;
+}
+
+function readClientAcceptedAt(value, nowMs) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  if (value > nowMs + kClientAcceptedAtMaxSkewMs) return null;
+  if (value < nowMs - kClientAcceptedAtMaxAgeMs) return null;
+  return admin.firestore.Timestamp.fromMillis(Math.round(value));
+}
+
+function readDeliveryAttempt(value) {
+  return Number.isInteger(value) && value >= 1 && value <= kMaxDeliveryAttempt ? value : 1;
+}
+
 const kMonths = [
   'janvier', 'février', 'mars', 'avril', 'mai', 'juin',
   'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre',
@@ -103,9 +144,33 @@ function configUnavailable() {
   );
 }
 
-exports.recordMerchantCgvAcceptance = functions
-  .region(kFunctionsRegion)
-  .https.onCall(async (data, context) => {
+// Journal serveur (Cloud Logging) : chaque acceptation enregistrée et chaque
+// refus, avec l'uid et le motif, sans e-mail ni user-agent. Un
+// delivery_attempt > 1 signale une acceptation d'abord perdue à
+// l'inscription puis renvoyée par l'app.
+async function recordAcceptanceLogged(data, context) {
+  const uid = context && context.auth ? context.auth.uid : null;
+  const source = data && typeof data.source === 'string' ? data.source : null;
+  const deliveryAttempt = readDeliveryAttempt(data && data.attempt);
+  try {
+    const result = await recordAcceptance(data, context);
+    functions.logger.info('MERCHANT_CGV_ACCEPTANCE_RECORDED', {
+      uid, version: result.version, source, deliveryAttempt, repaired: result.repaired,
+    });
+    return result;
+  } catch (error) {
+    functions.logger.warn('MERCHANT_CGV_ACCEPTANCE_REJECTED', {
+      uid,
+      source,
+      deliveryAttempt,
+      code: error && error.code ? error.code : 'internal',
+      reason: error && error.details && error.details.reason ? error.details.reason : null,
+    });
+    throw error;
+  }
+}
+
+async function recordAcceptance(data, context) {
     if (!context.auth) {
       throw new functions.https.HttpsError('unauthenticated', 'Connexion requise.');
     }
@@ -125,6 +190,8 @@ exports.recordMerchantCgvAcceptance = functions
     const contractsRef = db.doc(kContractsConfigPath);
     const email = await readAuthEmail(uid);
     const userAgent = readUserAgent(context.rawRequest);
+    const clientAcceptedAt = readClientAcceptedAt(data.clientAcceptedAtMs, Date.now());
+    const deliveryAttempt = readDeliveryAttempt(data.attempt);
 
     return db.runTransaction(async tx => {
       const [contracts, user] = await Promise.all([tx.get(contractsRef), tx.get(userRef)]);
@@ -140,7 +207,7 @@ exports.recordMerchantCgvAcceptance = functions
         );
       }
       const userData = user.exists ? user.data() || {} : null;
-      if (!userData || userData.user_role !== 'commercant') {
+      if (!userData || resolveDocumentRole(userData) !== 'commercant') {
         throw new functions.https.HttpsError('permission-denied', 'Réservé aux comptes commerçants.');
       }
 
@@ -172,6 +239,10 @@ exports.recordMerchantCgvAcceptance = functions
         cgv_effective_date: config.effectiveDate,
         checkbox_text: checkboxTextFor(config),
         accepted_at: acceptedAt,
+        // Heure de l'appareil quand la case a été cochée, si l'acceptation a
+        // été renvoyée plus tard ; indicative, accepted_at fait foi.
+        client_accepted_at: clientAcceptedAt,
+        delivery_attempt: deliveryAttempt,
         source: data.source,
         user_agent: userAgent,
       });
@@ -181,7 +252,11 @@ exports.recordMerchantCgvAcceptance = functions
       });
       return {accepted: true, version: config.version, repaired: false};
     });
-  });
+}
+
+exports.recordMerchantCgvAcceptance = functions
+  .region(kFunctionsRegion)
+  .https.onCall(recordAcceptanceLogged);
 
 // État de l'écran CGV pour l'app, qui ne peut lire ni l'interrupteur ni la
 // configuration des contrats (règles Firestore). L'écran n'est actif que si
@@ -203,4 +278,6 @@ exports.getMerchantCgvStatus = functions
   });
 
 exports._constants = {kMerchantCgvVersion, kMerchantCgvCheckboxText, kMerchantCgvUrl};
-exports._testHelpers = {readCgvConfig, checkboxTextFor, formatEffectiveDate};
+exports._testHelpers = {
+  readCgvConfig, checkboxTextFor, formatEffectiveDate, resolveDocumentRole, kRoleFields, kRoleAliases,
+};
