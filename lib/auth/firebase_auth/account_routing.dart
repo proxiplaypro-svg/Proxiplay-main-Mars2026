@@ -6,6 +6,8 @@ import '/app_state.dart';
 import '/backend/backend.dart';
 import '/backend/schema/enums/enums.dart';
 import '/auth/user_profile/user_profile_completion.dart';
+import '/utils/merchant_cgv.dart'
+    show MerchantCgvStatusLoader, fetchMerchantCgvStatus;
 import 'account_routing_logic.dart';
 export 'account_routing_logic.dart' show AuthenticatedHomeTarget;
 
@@ -306,6 +308,7 @@ Future<AuthenticatedHomeResolution> resolveAuthenticatedHome({
   String source = 'unknown',
   bool preferServer = false,
   bool allowRepair = true,
+  MerchantCgvStatusLoader? merchantCgvStatusLoader,
 }) async {
   final firebaseUser = FirebaseAuth.instance.currentUser;
   if (isGuestOrAnonymous) {
@@ -411,11 +414,20 @@ Future<AuthenticatedHomeResolution> resolveAuthenticatedHome({
   );
   // CGV commerçant : prioritaire sur l'espace commerçant, l'attente de
   // validation, le refus et le rappel de completion de profil ci-dessous.
-  target = applyMerchantCgvRequirement(
-    target: target,
-    effectiveRole: effectiveRole,
-    cgvAcceptedVersion: _trimmedString(data['cgv_accepted_version']),
-  );
+  // L'état de l'écran (interrupteur et version en vigueur) n'est demandé au
+  // serveur que pour un commerçant concerné ; toute erreur = écran fermé.
+  if (merchantCgvRequirementMayApply(
+      target: target, effectiveRole: effectiveRole)) {
+    final cgvStatus =
+        await (merchantCgvStatusLoader ?? fetchMerchantCgvStatus)();
+    target = applyMerchantCgvRequirement(
+      target: target,
+      effectiveRole: effectiveRole,
+      cgvAcceptedVersion: _trimmedString(data['cgv_accepted_version']),
+      gateEnabled: cgvStatus.gateEnabled,
+      currentVersion: cgvStatus.currentVersion,
+    );
+  }
 
   // Point d'entree unique pour le rappel de completion de profil, quel que
   // soit le provider (email, Google, Apple, ...) : avant, seul le chemin de

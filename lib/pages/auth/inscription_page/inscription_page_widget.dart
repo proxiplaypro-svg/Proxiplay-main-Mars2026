@@ -448,6 +448,51 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
     );
   }
 
+  void _showMerchantLegalTermsRequiredMessage() {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Veuillez accepter les conditions générales d\'utilisation et la politique de confidentialité pour continuer.',
+        ),
+      ),
+    );
+  }
+
+  /// Inscription commerçant : CGU et politique de confidentialité (liens
+  /// vers LegalPage), puis CGV (lien vers le PDF). Deux cases non précochées,
+  /// toutes deux obligatoires ; chaque lien s'ouvre par simple appui.
+  Widget _buildMerchantTermsCheckboxes() {
+    final theme = FlutterFlowTheme.of(context);
+    final textStyle = theme.bodyMedium.override(
+      font: GoogleFonts.inter(
+        fontWeight: theme.bodyMedium.fontWeight,
+        fontStyle: theme.bodyMedium.fontStyle,
+      ),
+      letterSpacing: 0.0,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        MerchantLegalTermsCheckbox(
+          value: _model.checkboxCommercantValue ??= false,
+          onChanged: (newValue) =>
+              safeSetState(() => _model.checkboxCommercantValue = newValue),
+          onOpenLegal: () => context.pushNamed(LegalPageWidget.routeName),
+          textStyle: textStyle,
+          accentColor: theme.primary,
+        ),
+        const SizedBox(height: 12),
+        MerchantCgvCheckbox(
+          value: _model.checkboxCommercantCgvValue ??= false,
+          onChanged: (newValue) =>
+              safeSetState(() => _model.checkboxCommercantCgvValue = newValue),
+          textStyle: textStyle,
+          accentColor: theme.primary,
+        ),
+      ],
+    );
+  }
+
   void _showMerchantCgvRequiredMessage() {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
@@ -3117,27 +3162,7 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                     Padding(
                                                       padding: const EdgeInsetsDirectional.fromSTEB(
                                                           0.0, 0.0, 0.0, 16.0),
-                                                      // CGV commerçant (version 2.1) : case non
-                                                      // précochée, lien vers le PDF par simple appui.
-                                                      child: MerchantCgvCheckbox(
-                                                        value: _model.checkboxCommercantValue ??= false,
-                                                        onChanged: (newValue) => safeSetState(() =>
-                                                            _model.checkboxCommercantValue = newValue),
-                                                        textStyle: FlutterFlowTheme.of(context)
-                                                            .bodyMedium
-                                                            .override(
-                                                              font: GoogleFonts.inter(
-                                                                fontWeight: FlutterFlowTheme.of(context)
-                                                                    .bodyMedium
-                                                                    .fontWeight,
-                                                                fontStyle: FlutterFlowTheme.of(context)
-                                                                    .bodyMedium
-                                                                    .fontStyle,
-                                                              ),
-                                                              letterSpacing: 0.0,
-                                                            ),
-                                                        accentColor: FlutterFlowTheme.of(context).primary,
-                                                      ),
+                                                      child: _buildMerchantTermsCheckboxes(),
                                                     ),
                                                     Align(
                                                       alignment:
@@ -3165,6 +3190,12 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                                 ?.unfocus();
                                                             if (_model
                                                                     .checkboxCommercantValue !=
+                                                                true) {
+                                                              _showMerchantLegalTermsRequiredMessage();
+                                                              return;
+                                                            }
+                                                            if (_model
+                                                                    .checkboxCommercantCgvValue !=
                                                                 true) {
                                                               _showMerchantCgvRequiredMessage();
                                                               return;

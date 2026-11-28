@@ -84,11 +84,12 @@ class _MerchantCgvPageWidgetState extends State<MerchantCgvPageWidget> {
       if (!mounted) return;
       await (widget.afterAccepted ?? _defaultAfterAccepted)(context);
     } catch (error) {
-      debugPrint('[MerchantCgv][Login] failed: ${error.runtimeType}');
+      final kind = classifyMerchantCgvError(error);
+      debugPrint(
+          '[MerchantCgv][Login] failed: ${error.runtimeType} kind=${kind.name}');
       if (mounted) {
         safeSetState(() {
-          _model.errorMessage =
-              'Votre acceptation n\'a pas pu être enregistrée. Vérifiez votre connexion puis réessayez.';
+          _model.errorMessage = merchantCgvErrorMessage(kind);
         });
       }
     } finally {

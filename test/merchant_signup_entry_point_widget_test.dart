@@ -25,6 +25,8 @@ import 'package:proxi_play/flutter_flow/internationalization.dart';
 import 'package:proxi_play/pages/auth/inscription_page/inscription_page_widget.dart';
 import 'package:proxi_play/pages/auth/login_page/login_page_widget.dart';
 import 'package:proxi_play/pages/auth/merchant_cgv_page/merchant_cgv_page_widget.dart';
+import 'package:proxi_play/index.dart' show LegalPageWidget;
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:proxi_play/utils/merchant_cgv.dart';
 import 'package:url_launcher_platform_interface/link.dart';
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
@@ -252,6 +254,12 @@ void main() {
             ),
           ),
         ),
+        // Page des mentions légales remplacée par un témoin.
+        GoRoute(
+          path: '/legalPage',
+          name: LegalPageWidget.routeName,
+          builder: (_, __) => const Text('legal-page-stub'),
+        ),
       ]);
 
   Future<void> pump(WidgetTester tester, GoRouter router) async {
@@ -429,26 +437,65 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    testWidgets('inscription pro : texte CGV exact, case non cochée, ancien texte CGU retiré',
+    testWidgets('inscription pro : case CGU / confidentialité et case CGV, textes exacts, non cochées',
         (tester) async {
       await openMerchantForm(tester);
+      final legal = find.byType(MerchantLegalTermsCheckbox);
+      expect(legal, findsOneWidget);
+      expect(tester.widget<MerchantLegalTermsCheckbox>(legal).value, isFalse);
+      final legalText =
+          tester.widget<Text>(find.byKey(const ValueKey('merchant_legal_terms_text')));
+      expect(legalText.textSpan!.toPlainText(), kMerchantLegalTermsText);
+
       final box = find.byType(MerchantCgvCheckbox);
       expect(box, findsOneWidget);
       expect(tester.widget<MerchantCgvCheckbox>(box).value, isFalse);
       final text = tester.widget<Text>(find.byKey(const ValueKey('merchant_cgv_text')));
       expect(text.textSpan!.toPlainText(), kMerchantCgvCheckboxText);
-      expect(find.textContaining('En cochant la case, vous acceptez nos'), findsNothing);
     });
 
-    testWidgets('inscription pro : case non cochée => inscription bloquée', (tester) async {
-      await openMerchantForm(tester);
+    Future<void> tapSignup(WidgetTester tester) async {
       final button = find.text('Inscription');
       await tester.ensureVisible(button);
       await tester.tap(button);
       await tester.pump();
+    }
+
+    testWidgets('inscription pro : aucune case cochée => bloquée sur les CGU', (tester) async {
+      await openMerchantForm(tester);
+      await tapSignup(tester);
+      expect(
+          find.text(
+              'Veuillez accepter les conditions générales d\'utilisation et la politique de confidentialité pour continuer.'),
+          findsOneWidget);
+      expect(auth.currentUser, isNull, reason: 'aucun compte créé');
+    });
+
+    testWidgets('inscription pro : CGU cochées, CGV non cochées => bloquée sur les CGV', (tester) async {
+      await openMerchantForm(tester);
+      await tester.ensureVisible(find.byType(MerchantLegalTermsCheckbox));
+      await tester.tap(find.byKey(const ValueKey('merchant_legal_terms_checkbox')));
+      await tester.pump();
+      await tapSignup(tester);
       expect(find.text('Veuillez accepter les conditions générales de vente pour continuer.'),
           findsOneWidget);
       expect(auth.currentUser, isNull, reason: 'aucun compte créé');
+    });
+
+    testWidgets('inscription pro : le lien CGU ouvre LegalPage par simple appui', (tester) async {
+      await openMerchantForm(tester);
+      await tester.ensureVisible(find.byType(MerchantLegalTermsCheckbox));
+      await tester.tapOnText(find.textRange.ofSubstring(kMerchantCguLinkText));
+      await tester.pumpAndSettle();
+      expect(find.text('legal-page-stub'), findsOneWidget);
+    });
+
+    testWidgets('inscription pro : le lien politique de confidentialité ouvre LegalPage', (tester) async {
+      await openMerchantForm(tester);
+      await tester.ensureVisible(find.byType(MerchantLegalTermsCheckbox));
+      await tester.tapOnText(find.textRange.ofSubstring(kMerchantPrivacyLinkText));
+      await tester.pumpAndSettle();
+      expect(find.text('legal-page-stub'), findsOneWidget);
     });
 
     testWidgets('inscription pro : le lien CGV s\'ouvre par simple appui', (tester) async {
@@ -550,6 +597,33 @@ void main() {
       expect(routed, 1);
       expect(find.byKey(const ValueKey('merchant_cgv_error')), findsNothing);
     });
+
+    for (final entry in <String, Object>{
+      'fonction indisponible':
+          FirebaseFunctionsException(code: 'not-found', message: 'NOT_FOUND'),
+      'accès refusé':
+          FirebaseFunctionsException(code: 'permission-denied', message: 'denied'),
+      'réseau': Exception('network'),
+      'version des CGV différente': FirebaseFunctionsException(
+          code: 'failed-precondition',
+          message: 'mismatch',
+          details: {'reason': 'cgv_version_mismatch', 'currentVersion': '2.2'}),
+    }.entries) {
+      testWidgets('écran CGV : message propre à l\'erreur « ${entry.key} »', (tester) async {
+        await pumpCgvPage(
+            tester,
+            MerchantCgvPageWidget(
+              recordAcceptance: () async => throw entry.value,
+              afterAccepted: (_) async {},
+            ));
+        await tester.tap(find.byType(Checkbox));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Continuer'));
+        await tester.pumpAndSettle();
+        final shown = tester.widget<Text>(find.byKey(const ValueKey('merchant_cgv_error'))).data;
+        expect(shown, merchantCgvErrorMessage(classifyMerchantCgvError(entry.value)));
+      });
+    }
   });
 
 }

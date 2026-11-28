@@ -95,35 +95,61 @@ AuthenticatedHomeTarget resolveTargetFromResolvedRole({
   return AuthenticatedHomeTarget.joueurHome;
 }
 
-/// CGV commerçant : un commerçant qui n'a encore accepté aucune version
-/// (cgv_accepted_version vide dans users/{uid}) passe d'abord par l'écran
-/// CGV, avant son espace, l'attente de validation ou l'écran de refus. Une
-/// seule fois : une version déjà acceptée suffit (pas de nouvelle demande à
-/// chaque nouvelle version). Sans effet pour les joueurs et l'admin.
-AuthenticatedHomeTarget applyMerchantCgvRequirement({
+/// Cibles que l'écran CGV commerçant peut précéder : l'espace commerçant,
+/// l'attente de validation et l'écran de refus. Permet de ne lire l'état de
+/// l'écran (appel serveur) que lorsqu'il peut s'appliquer.
+bool merchantCgvRequirementMayApply({
   required AuthenticatedHomeTarget target,
   required Roles? effectiveRole,
-  required String? cgvAcceptedVersion,
 }) {
   if (effectiveRole != Roles.commercant) {
-    return target;
-  }
-  if ((cgvAcceptedVersion ?? '').trim().isNotEmpty) {
-    return target;
+    return false;
   }
   switch (target) {
     case AuthenticatedHomeTarget.commercantHome:
     case AuthenticatedHomeTarget.waitingValidation:
     case AuthenticatedHomeTarget.rejected:
-      return AuthenticatedHomeTarget.merchantCgvRequired;
+      return true;
     case AuthenticatedHomeTarget.login:
     case AuthenticatedHomeTarget.joueurHome:
     case AuthenticatedHomeTarget.adminHome:
     case AuthenticatedHomeTarget.pendingInfo:
     case AuthenticatedHomeTarget.merchantCgvRequired:
     case AuthenticatedHomeTarget.routingIssue:
-      return target;
+      return false;
   }
+}
+
+/// CGV commerçant : un commerçant dont cgv_accepted_version (users/{uid})
+/// n'est pas la version en vigueur passe d'abord par l'écran CGV, avant son
+/// espace, l'attente de validation ou l'écran de refus.
+///
+/// Uniquement si l'écran est ouvert ([gateEnabled], interrupteur
+/// app_config/merchant_cgv_gate.enabled lu par le serveur) et qu'une
+/// version en vigueur est connue. Écran fermé ou version inconnue : routage
+/// habituel. Sans effet pour les joueurs et l'admin.
+AuthenticatedHomeTarget applyMerchantCgvRequirement({
+  required AuthenticatedHomeTarget target,
+  required Roles? effectiveRole,
+  required String? cgvAcceptedVersion,
+  required bool gateEnabled,
+  required String? currentVersion,
+}) {
+  if (!gateEnabled) {
+    return target;
+  }
+  final current = (currentVersion ?? '').trim();
+  if (current.isEmpty) {
+    return target;
+  }
+  if (!merchantCgvRequirementMayApply(
+      target: target, effectiveRole: effectiveRole)) {
+    return target;
+  }
+  if ((cgvAcceptedVersion ?? '').trim() == current) {
+    return target;
+  }
+  return AuthenticatedHomeTarget.merchantCgvRequired;
 }
 
 bool hasMerchantPlayerSignalConflict({
