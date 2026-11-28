@@ -1,24 +1,84 @@
 // Acceptation des CGV commerçant (case « J'accepte les CGV »).
-// Écrite uniquement par le serveur (SDK Admin) :
+//
+// Les CGV en vigueur sont lues dans app_config/merchant_contracts.cgv
+// (version, sha256, storage_path, url, effective_date), le document déjà
+// utilisé par le parcours de souscription. Il n'est lisible que par le
+// serveur : l'app ne le lit jamais directement.
+//
+// Écrit uniquement par le serveur (SDK Admin) :
 // - users/{uid} : cgv_accepted_version, cgv_accepted_at (lus par l'app pour
 //   savoir si l'écran CGV doit être affiché) ;
-// - merchant_cgv_acceptances/{uid}/history/{version} : trace pour l'admin.
-//   Aucune règle ne couvre cette collection : refusée par défaut aux clients.
+// - merchant_cgv_acceptances/{uid}/history/{version} : trace pour l'admin,
+//   avec l'empreinte et l'emplacement du PDF accepté. Aucune règle ne couvre
+//   cette collection : refusée par défaut aux clients.
 // Aucune adresse IP n'est enregistrée.
+//
+// L'écran bloquant à la connexion ne s'applique que si
+// app_config/merchant_cgv_gate.enabled === true (absent = fermé), lu par
+// getMerchantCgvStatus. L'acceptation à l'inscription, elle, est toujours
+// enregistrée.
 const functions = require('firebase-functions');
 const admin = require('firebase-admin');
 
 const kFunctionsRegion = 'us-central1';
 
-// Doivent rester identiques à lib/utils/merchant_cgv.dart (test dédié).
+// Doivent rester identiques à lib/utils/merchant_cgv.dart (test dédié) pour
+// les CGV 2.1 : l'app affiche ce texte, le serveur l'enregistre.
 const kMerchantCgvVersion = '2.1';
 const kMerchantCgvCheckboxText =
   "J'ai lu et j'accepte les conditions générales de vente PROXIPLAY " +
   '(version 2.1, applicables à compter du 1er décembre 2026).';
 const kMerchantCgvUrl = 'https://www.proxiplay.fr/legal-content/sections/CGV.pdf';
 
+const kContractsConfigPath = 'app_config/merchant_contracts';
+const kGateConfigPath = 'app_config/merchant_cgv_gate';
+
 const kSources = ['signup', 'login'];
 const kUserAgentMaxLength = 300;
+
+const kMonths = [
+  'janvier', 'février', 'mars', 'avril', 'mai', 'juin',
+  'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre',
+];
+
+function text(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * CGV en vigueur, validées. Renvoie null si la configuration est absente
+ * ou incomplète : aucune acceptation ne peut alors être enregistrée.
+ */
+function readCgvConfig(contractsData) {
+  const cgv = contractsData && typeof contractsData.cgv === 'object' ? contractsData.cgv : null;
+  if (!cgv) return null;
+  const config = {
+    version: text(cgv.version),
+    sha256: text(cgv.sha256).toLowerCase(),
+    storagePath: text(cgv.storage_path),
+    url: text(cgv.url),
+    effectiveDate: text(cgv.effective_date),
+  };
+  if (!config.version) return null;
+  if (!/^[0-9a-f]{64}$/.test(config.sha256)) return null;
+  if (!config.storagePath) return null;
+  if (!/^https:\/\//.test(config.url)) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(config.effectiveDate)) return null;
+  return config;
+}
+
+/** "2026-12-01" -> "1er décembre 2026". */
+function formatEffectiveDate(isoDate) {
+  const [year, month, day] = isoDate.split('-').map(Number);
+  const dayText = day === 1 ? '1er' : String(day);
+  return `${dayText} ${kMonths[month - 1]} ${year}`;
+}
+
+/** Texte de la case pour des CGV données (identique à l'app pour la 2.1). */
+function checkboxTextFor(config) {
+  return "J'ai lu et j'accepte les conditions générales de vente PROXIPLAY " +
+    `(version ${config.version}, applicables à compter du ${formatEffectiveDate(config.effectiveDate)}).`;
+}
 
 function readUserAgent(rawRequest) {
   const value = rawRequest && rawRequest.headers ? rawRequest.headers['user-agent'] : '';
@@ -35,6 +95,14 @@ async function readAuthEmail(uid) {
   }
 }
 
+function configUnavailable() {
+  return new functions.https.HttpsError(
+    'failed-precondition',
+    'CGV en vigueur indisponibles.',
+    {reason: 'cgv_config_unavailable'},
+  );
+}
+
 exports.recordMerchantCgvAcceptance = functions
   .region(kFunctionsRegion)
   .https.onCall(async (data, context) => {
@@ -47,37 +115,92 @@ exports.recordMerchantCgvAcceptance = functions
     if (!kSources.includes(data.source)) {
       throw new functions.https.HttpsError('invalid-argument', 'Origine invalide.');
     }
+    const requestedVersion = text(data.version);
+    if (!requestedVersion) {
+      throw new functions.https.HttpsError('invalid-argument', 'Version des CGV requise.');
+    }
     const uid = context.auth.uid;
     const db = admin.firestore();
     const userRef = db.doc(`users/${uid}`);
-    const historyRef = db.doc(`merchant_cgv_acceptances/${uid}/history/${kMerchantCgvVersion}`);
+    const contractsRef = db.doc(kContractsConfigPath);
     const email = await readAuthEmail(uid);
     const userAgent = readUserAgent(context.rawRequest);
 
-    await db.runTransaction(async tx => {
-      const [user, history] = await Promise.all([tx.get(userRef), tx.get(historyRef)]);
-      if (!user.exists || (user.data() || {}).user_role !== 'commercant') {
+    return db.runTransaction(async tx => {
+      const [contracts, user] = await Promise.all([tx.get(contractsRef), tx.get(userRef)]);
+      const config = readCgvConfig(contracts.exists ? contracts.data() : null);
+      if (!config) throw configUnavailable();
+      if (requestedVersion !== config.version) {
+        // L'app a affiché une autre version que celle en vigueur : rien n'est
+        // enregistré, l'app demande une mise à jour.
+        throw new functions.https.HttpsError(
+          'failed-precondition',
+          'Une autre version des CGV est en vigueur.',
+          {reason: 'cgv_version_mismatch', currentVersion: config.version},
+        );
+      }
+      const userData = user.exists ? user.data() || {} : null;
+      if (!userData || userData.user_role !== 'commercant') {
         throw new functions.https.HttpsError('permission-denied', 'Réservé aux comptes commerçants.');
       }
-      // Déjà acceptée pour cette version : succès idempotent, rien n'est réécrit
-      // (la date d'origine est conservée).
-      if (history.exists) return;
+
+      const historyRef = db.doc(`merchant_cgv_acceptances/${uid}/history/${config.version}`);
+      const history = await tx.get(historyRef);
+      if (history.exists) {
+        // Déjà acceptée pour cette version : la trace n'est jamais réécrite
+        // (date et origine d'origine conservées). La fiche est réparée si
+        // elle a perdu ou ne porte pas cette acceptation.
+        const historyData = history.data() || {};
+        const repaired = userData.cgv_accepted_version !== config.version || !userData.cgv_accepted_at;
+        if (repaired) {
+          tx.update(userRef, {
+            cgv_accepted_version: config.version,
+            cgv_accepted_at: historyData.accepted_at || admin.firestore.FieldValue.serverTimestamp(),
+          });
+        }
+        return {accepted: true, version: config.version, repaired};
+      }
+
       const acceptedAt = admin.firestore.FieldValue.serverTimestamp();
       tx.create(historyRef, {
         uid,
         email,
-        cgv_version: kMerchantCgvVersion,
-        checkbox_text: kMerchantCgvCheckboxText,
+        cgv_version: config.version,
+        cgv_sha256: config.sha256,
+        cgv_storage_path: config.storagePath,
+        cgv_url: config.url,
+        cgv_effective_date: config.effectiveDate,
+        checkbox_text: checkboxTextFor(config),
         accepted_at: acceptedAt,
         source: data.source,
         user_agent: userAgent,
       });
       tx.update(userRef, {
-        cgv_accepted_version: kMerchantCgvVersion,
+        cgv_accepted_version: config.version,
         cgv_accepted_at: acceptedAt,
       });
+      return {accepted: true, version: config.version, repaired: false};
     });
-    return {accepted: true, version: kMerchantCgvVersion};
+  });
+
+// État de l'écran CGV pour l'app, qui ne peut lire ni l'interrupteur ni la
+// configuration des contrats (règles Firestore). L'écran n'est actif que si
+// l'interrupteur vaut true ET que des CGV valides sont en vigueur.
+exports.getMerchantCgvStatus = functions
+  .region(kFunctionsRegion)
+  .https.onCall(async (_data, context) => {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'Connexion requise.');
+    }
+    const db = admin.firestore();
+    const [gate, contracts] = await Promise.all([
+      db.doc(kGateConfigPath).get(),
+      db.doc(kContractsConfigPath).get(),
+    ]);
+    const config = readCgvConfig(contracts.exists ? contracts.data() : null);
+    const gateEnabled = gate.exists && (gate.data() || {}).enabled === true && config !== null;
+    return {gateEnabled, currentVersion: config ? config.version : ''};
   });
 
 exports._constants = {kMerchantCgvVersion, kMerchantCgvCheckboxText, kMerchantCgvUrl};
+exports._testHelpers = {readCgvConfig, checkboxTextFor, formatEffectiveDate};
