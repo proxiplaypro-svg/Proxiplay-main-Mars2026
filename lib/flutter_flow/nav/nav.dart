@@ -886,25 +886,35 @@ extension NavigationExtensions on BuildContext {
             );
 
   void safePop() {
-    // If there is only one route on the stack, navigate to the initial
-    // page instead of popping.
-    if (canPop()) {
+    final isLoggedIn =
+        AppStateNotifier.instance.loggedIn && currentUserUid.isNotEmpty;
+    // Pop, unless the stack is empty or popping would reveal '/' (the login
+    // page) to a signed-in user, e.g. on a screen opened by a deep link:
+    // then go to the user's home. See shouldSafePopPop.
+    if (shouldSafePopPop(
+      canPop: canPop(),
+      isLoggedIn: isLoggedIn,
+      stackLocations: GoRouter.of(this)
+          .routerDelegate
+          .currentConfiguration
+          .matches
+          .map((match) => match.matchedLocation)
+          .toList(),
+    )) {
       pop();
-    } else {
-      final isLoggedIn =
-          AppStateNotifier.instance.loggedIn && currentUserUid.isNotEmpty;
-      if (!isLoggedIn) {
-        go(LoginPageWidget.routePath);
-        return;
-      }
-      switch (resolveSafePopFallbackHome(currentUserDocument?.userRole)) {
-        case SafePopFallbackHome.commercant:
-          go(HomeCommercantPageWidget.routePath);
-        case SafePopFallbackHome.admin:
-          go(HomeAdminPageWidget.routePath);
-        case SafePopFallbackHome.joueur:
-          go(HomeJoueurPageWidget.routePath);
-      }
+      return;
+    }
+    if (!isLoggedIn) {
+      go(LoginPageWidget.routePath);
+      return;
+    }
+    switch (resolveSafePopFallbackHome(currentUserDocument?.userRole)) {
+      case SafePopFallbackHome.commercant:
+        go(HomeCommercantPageWidget.routePath);
+      case SafePopFallbackHome.admin:
+        go(HomeAdminPageWidget.routePath);
+      case SafePopFallbackHome.joueur:
+        go(HomeJoueurPageWidget.routePath);
     }
   }
 }
