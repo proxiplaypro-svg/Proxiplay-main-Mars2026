@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '/flutter_flow/flutter_flow_util.dart';
 import '/services/ad_system_service.dart';
+import '/utils/ad_destination.dart';
 import '/utils/ad_system_utils.dart';
 
 /// Home advertising banner (sold directly by ProxiPlay, not AdMob).
@@ -227,11 +228,9 @@ class _AdBannerZoneState extends State<AdBannerZone>
     if (config.destinationUrl.isEmpty) return;
     unawaited(widget.service
         .recordClick(widget.placement, campaignId: config.campaignId));
-    try {
-      await launchURL(config.destinationUrl);
-    } catch (_) {
-      // Une destination mal configuree ne doit jamais faire planter la Home.
-    }
+    // Ecran de l'app ou page web ; ne leve jamais, pour ne pas faire
+    // planter la Home sur une destination mal configuree.
+    await openAdDestination(context, config.destinationUrl);
   }
 
   @override
