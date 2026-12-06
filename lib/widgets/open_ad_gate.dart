@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '/flutter_flow/flutter_flow_util.dart';
 import '/services/ad_system_service.dart';
+import '/utils/ad_destination.dart';
 import '/utils/ad_system_utils.dart';
 
 /// Publicite plein ecran a l'ouverture (vendue en direct par ProxiPlay, pas
@@ -123,11 +124,9 @@ class _OpenAdGateState extends State<OpenAdGate> {
       return;
     }
     unawaited(_service.recordClick('open', campaignId: ad.campaignId));
-    try {
-      await launchURL(ad.destinationUrl);
-    } catch (_) {
-      // Une destination mal configuree ne doit jamais faire planter l'app.
-    }
+    // Ecran de l'app ou page web ; ne leve jamais, pour ne pas faire
+    // planter l'app sur une destination mal configuree.
+    await openAdDestination(context, ad.destinationUrl);
   }
 
   @override
