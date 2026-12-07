@@ -179,3 +179,39 @@ test("journal des corrections : lecture admin seulement, aucune ecriture client"
   await assertFails(setDoc(doc(admin, "users/with_birthday/birthday_corrections/c2"), {reason: "x"}));
   await assertFails(deleteDoc(doc(admin, "users/with_birthday/birthday_corrections/c1")));
 });
+
+// Joueurs restes en 1.1.3 : le formulaire renvoie la date avec tout le
+// profil. Une date differente fait refuser TOUT l'enregistrement (nom,
+// ville compris), pas seulement la date : c'est ce que le message support
+// doit expliquer.
+test("1.1.3 : une autre date fait refuser tout l'enregistrement du profil", async () => {
+  const ref = doc(playerDb("with_birthday"), "users", "with_birthday");
+  await assertFails(setDoc(ref, {...profileFields(), city: "Roubaix", birthday: kOtherBirthday}, {merge: true}));
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const data = (await getDoc(doc(context.firestore(), "users", "with_birthday"))).data();
+    if (data.city !== undefined) throw new Error("profil enregistre malgre le refus");
+  });
+});
+
+// La comparaison porte sur l'instant exact, pas sur le jour : le meme jour
+// a une autre heure (appareil dans un autre fuseau, date posee par l'Admin a
+// minuit heure de Paris) est une modification, donc refusee.
+test("meme jour calendaire mais autre instant : refuse comme une modification", async () => {
+  const sameDayOtherHour = Timestamp.fromMillis(kBirthday.toMillis() + 60 * 60 * 1000);
+  await assertFails(updateDoc(doc(playerDb("with_birthday"), "users", "with_birthday"),
+    {birthday: sameDayOtherHour}));
+});
+
+test("jamais sur le compte d'un autre joueur, jamais sans connexion", async () => {
+  await assertFails(updateDoc(doc(playerDb("with_birthday"), "users", "without_birthday"),
+    {birthday: kBirthday}));
+  await assertFails(updateDoc(doc(testEnv.unauthenticatedContext().firestore(), "users", "without_birthday"),
+    {birthday: kBirthday}));
+});
+
+test("date plausible : bornes 01/01/1900 et maintenant incluses", async () => {
+  await assertSucceeds(updateDoc(doc(playerDb("without_birthday"), "users", "without_birthday"),
+    {birthday: Timestamp.fromDate(new Date("1900-01-01T00:00:00Z"))}));
+  await assertSucceeds(updateDoc(doc(playerDb("null_birthday"), "users", "null_birthday"),
+    {birthday: Timestamp.fromMillis(Date.now() - 1000)}));
+});
