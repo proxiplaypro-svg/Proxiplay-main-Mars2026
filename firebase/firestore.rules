@@ -135,6 +135,61 @@ service cloud.firestore {
       );
     }
 
+    // A la creation, aucun champ pilote par le serveur ne doit pouvoir etre
+    // force par le commercant lui-meme : un jeu cree par un commercant doit
+    // toujours naitre en brouillon, sans gagnant ni participation deja
+    // comptee. La publication (visible_public), le resultat (hasWinner,
+    // main_prize_winner) et les compteurs (participations) restent ensuite
+    // reserves au serveur via isSafeMerchantGameUpdate() ci-dessus, qui ne
+    // les autorise jamais non plus en update.
+    function isSafeMerchantGameCreate(data) {
+      return data.get('visible_public', false) == false &&
+        data.get('hasWinner', false) == false &&
+        data.get('main_prize_winner', null) == null &&
+        data.get('participations', 0) == 0;
+    }
+
+    // Un jeu dont le tirage/l'attribution du lot principal est deja
+    // finalise (voir main_prize_draw.js, qui n'ecrit jamais ces 4 champs
+    // ensemble autrement que depuis le resultat d'un vrai tirage) ne doit
+    // plus jamais pouvoir redevenir une "nouvelle edition" sur le MEME
+    // document -- c'est exactement ce qui a permis la reactivation
+    // accidentelle en production d'un jeu deja clos (instant_winners et
+    // participants de l'ancienne edition restes en place, nouveau
+    // draw_status jamais tente car main_prize_draw.js le voit deja
+    // "already_finalized"). Organiser une nouvelle edition passe par
+    // Dupliquer (nouveau gameId), jamais par une correction de ce
+    // document-ci.
+    function isGameFinalized(data) {
+      return data.get('hasWinner', false) == true ||
+        data.get('main_prize_winner', null) != null ||
+        data.get('draw_status', null) in
+          ['completed', 'no_main_prize', 'no_eligible_entries'] ||
+        data.get('drawn_at', null) != null;
+    }
+
+    // Un jeu finalise reste corrigeable (titre, description, photo...)
+    // tant que la correction ne touche ni ses marqueurs de finalisation
+    // (jamais de reecriture/effacement d'un historique reel) ni les
+    // champs qui le feraient revivre comme actif/visible : date de fin,
+    // statut, visibilite publique.
+    function isSafeFinalizedGameUpdate() {
+      return resource.data.get('end_date', null) ==
+          request.resource.data.get('end_date', null) &&
+        resource.data.get('status', null) ==
+          request.resource.data.get('status', null) &&
+        resource.data.get('visible_public', null) ==
+          request.resource.data.get('visible_public', null) &&
+        resource.data.get('hasWinner', false) ==
+          request.resource.data.get('hasWinner', false) &&
+        resource.data.get('main_prize_winner', null) ==
+          request.resource.data.get('main_prize_winner', null) &&
+        resource.data.get('draw_status', null) ==
+          request.resource.data.get('draw_status', null) &&
+        resource.data.get('drawn_at', null) ==
+          request.resource.data.get('drawn_at', null);
+    }
+
     function isMerchantOwnerOfEnseigne(enseigneRef) {
       return isSignedIn() &&
         enseigneRef != null &&
@@ -219,6 +274,7 @@ service cloud.firestore {
     function isAllowedSelfUserCreate(userId) {
       return isSelf(userId) &&
         request.resource.data.uid == request.auth.uid &&
+        !('marketing_consent' in request.resource.data) &&
         (!('userRole' in request.resource.data) ||
           request.resource.data.userRole in ['joueur', 'commercant']) &&
         (
@@ -227,11 +283,49 @@ service cloud.firestore {
         ) &&
         !('account_status' in request.resource.data) &&
         !('remaining_part' in request.resource.data) &&
+        // Reserve de parties bonus (1.1.4) : ecrite par le serveur seulement.
+        !('bonus_part' in request.resource.data) &&
+        !('bonus_part_updated_at' in request.resource.data) &&
         !('allGamesAccessUntil' in request.resource.data) &&
         !('games_played_count' in request.resource.data) &&
         !('player_status_cached' in request.resource.data) &&
         !('last_inactive_relaunch_at' in request.resource.data) &&
-        !('last_real_activity_at' in request.resource.data);
+        !('last_real_activity_at' in request.resource.data) &&
+        (
+          !('birthday' in request.resource.data) ||
+          request.resource.data.birthday == null ||
+          isPlausibleBirthday(request.resource.data.birthday)
+        );
+    }
+
+    // Date de naissance (1.1.4) : elle conditionne les jeux et publicites
+    // reserves aux majeurs, l'eligibilite marketing (15 ans) et le cadeau
+    // d'anniversaire. Le joueur la saisit une fois ; une fois enregistree,
+    // elle n'est plus modifiable que par la callable
+    // adminCorrectPlayerBirthday (motif obligatoire, correction journalisee).
+    function isPlausibleBirthday(value) {
+      return value is timestamp &&
+        value >= timestamp.date(1900, 1, 1) &&
+        value <= request.time;
+    }
+
+    function hasStoredBirthday() {
+      return ('birthday' in resource.data) && resource.data.birthday != null;
+    }
+
+    function touchesBirthday() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasAny(['birthday']);
+    }
+
+    // Une valeur identique n'est pas "affectee" : les anciennes versions de
+    // l'app, qui renvoient la date enregistree a chaque validation du
+    // formulaire, continuent de fonctionner. Retirer la date est refuse
+    // (request.resource.data.birthday absent : l'evaluation echoue).
+    function isAllowedSelfBirthdayWrite() {
+      return !touchesBirthday() ||
+        (!hasStoredBirthday() &&
+          isPlausibleBirthday(request.resource.data.birthday));
     }
 
     function isSafeSelfUserUpdate() {
@@ -272,8 +366,37 @@ service cloud.firestore {
       allow create: if isAdmin() || isAllowedSelfUserCreate(document);
       allow get: if isSelf(document) || isAdmin();
       allow list: if isAdmin();
-      allow update: if isAdmin() || (isSelf(document) && isSafeSelfUserUpdate());
-      allow delete: if isSelf(document) || isAdmin();
+      // Meme un administrateur ne modifie pas la date de naissance depuis un
+      // client : la correction passe par la callable, qui la journalise.
+      allow update: if (isAdmin() && !touchesBirthday()) ||
+        (isSelf(document) && isSafeSelfUserUpdate() &&
+          isAllowedSelfBirthdayWrite());
+      // Le joueur supprime son compte par Firebase Auth (profil > supprimer
+      // mon compte) ; onUserDeleted efface ensuite le document avec le SDK
+      // Admin. L'Admin passe par adminDeletePlayerAccount (compte Auth
+      // supprime, journal) ou deleteCommercantAccount. Une suppression
+      // directe du seul document, par le joueur ou depuis la console,
+      // laissait le compte Auth actif : l'app recreait la fiche a la
+      // connexion suivante, avec une autre date de naissance.
+      allow delete: if false;
+    }
+
+    // Journal des corrections de date de naissance : ecrit uniquement par la
+    // callable adminCorrectPlayerBirthday (SDK Admin), lu par l'Admin. Il ne
+    // contient ni l'ancienne ni la nouvelle date (tranches d'age seulement)
+    // et il est supprime avec le compte (onUserDeleted).
+    match /users/{userId}/birthday_corrections/{correctionId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Journal des suppressions de comptes joueurs par l'Admin : ecrit
+    // uniquement par la callable adminDeletePlayerAccount (SDK Admin).
+    // Identifiant technique du compte, administrateur, motif, resultat ;
+    // aucune donnee de profil.
+    match /admin_account_deletions/{deletionId} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
     match /users/{parent}/favorite_games/{document} {
@@ -297,10 +420,18 @@ service cloud.firestore {
       allow update: if (isAdmin() &&
         (!isManagedByAdmin(resource.data) || isManagedByAdmin(request.resource.data) ||
           canLeaveAdminMode(request.resource.data))) ||
-        (isOwnerRef(resource.data.owner) && !isManagedByAdmin(resource.data) &&
+        // ownsShopData() plutot que isOwnerRef(resource.data.owner) seul : une
+        // enseigne creee par la console admin (proxiplay-admin/merchantServer.ts)
+        // ecrit `owner` comme STRING ('/users/{uid}') et `owner_id` comme vraie
+        // DocumentReference -- isOwnerRef seul (comparaison stricte de type path)
+        // ne reconnait jamais la string et bloquait tout commercant onboarde par
+        // ce chemin. ownsShopData() est deja le contrat utilise ailleurs dans ce
+        // fichier (ownsGame()) pour cette meme question, et tolere les deux
+        // champs/formats sans rien assouplir d'autre.
+        (ownsShopData(resource.data) && !isManagedByAdmin(resource.data) &&
           isSafeMerchantEnseigneUpdate());
       allow delete: if isAdmin() ||
-        (isOwnerRef(resource.data.owner) && !isManagedByAdmin(resource.data));
+        (ownsShopData(resource.data) && !isManagedByAdmin(resource.data));
     }
 
     // Ownership is assigned by admin/server, never by a client-supplied email.
@@ -314,9 +445,12 @@ service cloud.firestore {
         ]));
     }
 
+    // These prize types are ProxiPlay lots, unless explicitly marked as
+    // collected at a partner shop (e.g. a monthly challenge with a partner).
     function isMerchantPrize(data) {
       return data.get('fulfillment_type', 'merchant') == 'merchant' &&
-        !(data.get('prize_type', '') in ['animation', 'referral_game', 'monthly_challenge']);
+        (!(data.get('prize_type', '') in ['animation', 'referral_game', 'monthly_challenge']) ||
+          data.get('fulfillment_type', '') == 'merchant');
     }
 
     match /games/{document} {
@@ -325,10 +459,12 @@ service cloud.firestore {
           request.auth != null &&
           request.resource.data.create_by == /databases/$(database)/documents/users/$(request.auth.uid) &&
           ownsGame(request.resource.data) &&
-          isApprovedMerchant()
+          isApprovedMerchant() &&
+          isSafeMerchantGameCreate(request.resource.data)
         );
       allow read: if true;
-      allow update: if isAdmin() ||
+      allow update: if (isAdmin() &&
+          (!isGameFinalized(resource.data) || isSafeFinalizedGameUpdate())) ||
         (ownsGame(resource.data) &&
           isSafeMerchantGameUpdate());
       allow delete: if isAdmin() ||
@@ -545,6 +681,34 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
+    // Active/desactive le bloc "Parrainer un commercant" de la Home joueur
+    // sans nouvelle release (meme pattern que app_config/share_promo).
+    // Fail-closed cote app : un etat non charge/erreur masque le bloc.
+    //
+    // Conditions du programme (1.1.4) : champ "conditions" et historique
+    // "conditions_versions", publies uniquement par la callable
+    // adminPublishMerchantReferralConditions (SDK admin, validation et
+    // historique). Un client, meme admin, ne peut ecrire que "enabled"
+    // (interrupteur de l'Admin web, setDoc merge {enabled}) et doit le laisser
+    // booleen. Le programme n'est ouvert que si enabled == true, partout
+    // (app et serveur) ; le document ne se supprime jamais, pour que l'etat
+    // affiche dans l'Admin reste explicite.
+    match /app_config/merchant_referral {
+      allow read: if true;
+      allow create: if isAdmin() &&
+        request.resource.data.keys().hasOnly(['enabled']) &&
+        request.resource.data.enabled is bool;
+      allow update: if isAdmin() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['enabled']) &&
+        request.resource.data.enabled is bool;
+      allow delete: if false;
+
+      match /conditions_versions/{version} {
+        allow read: if isSignedIn();
+        allow write: if false;
+      }
+    }
+
     match /app_config/monthly_challenge {
       allow read: if true;
       allow write: if isAdmin();
@@ -556,6 +720,18 @@ service cloud.firestore {
     }
 
     match /app_config/mobile_versioning {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Systeme publicitaire ProxiPlay (vendu en direct, pas AdMob). Deux
+    // documents singleton -- un par emplacement -- plutot qu'une collection
+    // avec requetes/index : un seul encart actif par emplacement a la fois
+    // suffit au besoin exprime (pas de rotation multi-annonces en V1).
+    // Lecture publique necessaire : la pub s'affiche aussi aux invites.
+    // Ecriture reservee a l'Admin ; impressions/clics jamais incrementes
+    // directement par un client (voir la Callable recordAdEvent, SDK admin).
+    match /ads/{placement} {
       allow read: if true;
       allow write: if isAdmin();
     }
@@ -634,9 +810,90 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Single non-personal metric consumed by the public marketing site.
+    // Public clients can fetch this exact document, but can neither enumerate
+    // metrics nor write any field.
+    match /public_metrics/games_played {
+      allow get: if true;
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // Cacheable catalogue for the public marketing site. It contains only
+    // server-projected, non-personal fields for games currently in progress.
+    // Exact-document get only: no enumeration and no client-side mutation.
+    match /public_content/active_catalog {
+      allow get: if true;
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
     match /stats/{document} {
       allow read: if true;
       allow write: if false;
+    }
+
+    // Abonnement Stripe d'un commercant (chantier paiement commercant,
+    // proxiplay.fr). Un seul abonnement par compte commercant (document
+    // d'id = l'uid du commercant), qui couvre TOUTES ses enseignes -- pas
+    // un abonnement par enseigne. Stripe est la source de verite
+    // financiere : ce document n'est qu'un miroir ecrit UNIQUEMENT par les
+    // Cloud Functions (webhook + callables, SDK admin, hors regles). Aucun
+    // client ne peut jamais s'attribuer subscriptionStatus=active ou
+    // modifier une reference Stripe. Le commercant peut seulement lire son
+    // propre etat pour l'espace commercant du site.
+    match /merchant_subscriptions/{merchantUserId} {
+      allow read: if isAdmin() || isSelf(merchantUserId);
+      allow write: if false;
+    }
+
+    // Tarif negocie pour un commercant multi-enseignes ("Grandes enseignes
+    // a partir de 1825EUR/an" peut etre ajuste au cas par cas). Fixe
+    // UNIQUEMENT par l'Admin (callable adminSetMerchantCustomOffer, SDK
+    // admin) ; jamais un montant que le commercant ou un joueur pourrait
+    // choisir ou modifier lui-meme.
+    match /merchant_custom_offers/{merchantUserId} {
+      allow read: if isAdmin() || isSelf(merchantUserId);
+      allow write: if false;
+    }
+
+    // Parrainage commercant (50 EUR en bons cadeaux pour le parrain). Document d'id = l'uid du
+    // commercant parraine : la cle d'unicite est le compte commercant
+    // lui-meme (coherent avec "un paiement par commercant"), ce qui
+    // empeche structurellement plus d'une prime pour le meme commercant,
+    // quel que soit le nombre d'enseignes qu'il possede. Ecrit uniquement
+    // par les Cloud Functions (lien a la creation du Checkout, transition
+    // eligible au premier paiement confirme par webhook, decisions Admin).
+    // Un commercant ou un joueur ne peut jamais lire le lien d'un tiers ni
+    // ecrire quelque champ que ce soit -- notamment pas son propre statut
+    // de recompense.
+    match /merchant_referrals/{merchantUserId} {
+      allow read: if isAdmin() ||
+        (isSignedIn() && (
+          request.auth.uid == merchantUserId ||
+          resource.data.inviter_user_id == /databases/$(database)/documents/users/$(request.auth.uid)
+        ));
+      allow write: if false;
+    }
+
+    // Codes de parrainage commercant, distincts des codes du parrainage
+    // joueur existant (share_promo) : programme different (50 EUR en bons cadeaux vs
+    // bonus en jeu), espace de codes separe pour ne jamais les confondre.
+    // Genere uniquement par la Callable generateMerchantReferralCode (SDK
+    // admin) -- jamais en ecriture directe client, pour empecher la
+    // generation massive/predictible de codes. Un joueur peut lire
+    // uniquement son propre code.
+    match /merchant_referral_codes/{code} {
+      allow read: if isAdmin() ||
+        (isSignedIn() && resource.data.inviter_user_id ==
+          /databases/$(database)/documents/users/$(request.auth.uid));
+      allow write: if false;
+    }
+
+    // Deduplication des evenements webhook Stripe : jamais ecrit ni lu par
+    // un client, seulement par la Cloud Function stripeWebhook (SDK admin).
+    match /stripe_webhook_events/{eventId} {
+      allow read, write: if false;
     }
   }
 }

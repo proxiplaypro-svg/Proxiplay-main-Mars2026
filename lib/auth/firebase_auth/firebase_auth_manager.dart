@@ -3,11 +3,15 @@ import 'dart:async';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import '../account_deletion.dart';
 import '../auth_manager.dart';
 import '../../app_state.dart';
 
 import '/backend/backend.dart';
 import '/backend/schema/enums/enums.dart';
+import '/backend/push_notifications/fcm_device_detach.dart';
+import '/backend/push_notifications/push_notifications_util.dart'
+    show defaultFcmDetachDeps, isFcmEnabledOnThisDevice;
 import 'anonymous_auth.dart';
 import 'apple_auth.dart';
 import 'email_auth.dart';
@@ -15,6 +19,7 @@ import 'firebase_user_provider.dart';
 import 'google_auth.dart';
 import 'jwt_token_auth.dart';
 import 'github_auth.dart';
+import 'reauthenticate.dart';
 
 export '../base_auth_user_provider.dart';
 
@@ -56,34 +61,43 @@ class FirebaseAuthManager extends AuthManager
   ConfirmationResult? _webPhoneAuthConfirmationResult;
   FirebasePhoneAuthManager phoneAuthManager = FirebasePhoneAuthManager();
 
+  // Every "Se déconnecter" goes through here. This device is first detached
+  // from the account (its token document deleted, the token invalidated) so
+  // that the account's messages stop reaching it; the sign-out itself never
+  // depends on that succeeding. No token is registered meanwhile.
   @override
-  Future signOut() {
+  Future signOut() async {
     FFAppState().isGuest = false;
     FFAppState().clearProfileCompletionPromptState();
-    return FirebaseAuth.instance.signOut();
-  }
-
-  @override
-  Future deleteUser(BuildContext context) async {
+    fcmRegistrationSuspended = true;
     try {
-      if (!loggedIn) {
-        return;
-      }
-      await currentUser?.delete();
-    } on FirebaseAuthException catch (e) {
-      if (e.code == 'requires-recent-login') {
-        if (!context.mounted) {
-          return;
-        }
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-              content: Text(
-                  'Too long since most recent sign in. Sign in again before deleting your account.')),
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      if (isFcmEnabledOnThisDevice() && uid != null && uid.isNotEmpty) {
+        await detachDeviceFromAccount(
+          userPath: 'users/$uid',
+          deps: defaultFcmDetachDeps(),
         );
       }
+      return await FirebaseAuth.instance.signOut();
+    } finally {
+      fcmRegistrationSuspended = false;
     }
   }
+
+  // Seule une suppression confirmee par Firebase Auth renvoie `deleted`.
+  // Connexion trop ancienne : reauthentification avec le mode de connexion
+  // du joueur, puis une seule nouvelle tentative. L'appelant informe le
+  // joueur ; aucun message ni redirection ici.
+  @override
+  Future<AccountDeletionOutcome> deleteUser(BuildContext context) =>
+      deleteAccountWithReauth(
+        signedIn: loggedIn && FirebaseAuth.instance.currentUser != null,
+        delete: () => FirebaseAuth.instance.currentUser!.delete(),
+        reauthenticate: () async =>
+            context.mounted && await reauthenticateCurrentUser(context),
+        errorCode: (error) =>
+            error is FirebaseAuthException ? error.code : null,
+      );
 
   @override
   Future updateEmail({
@@ -178,12 +192,14 @@ class FirebaseAuthManager extends AuthManager
   Future<BaseAuthUser?> signInWithEmail(
     BuildContext context,
     String email,
-    String password,
-  ) =>
+    String password, {
+    Roles? roleHint,
+  }) =>
       _signInOrCreateAccount(
         context,
         () => emailSignInFunc(email, password),
         'EMAIL',
+        roleHint: roleHint,
       );
 
   @override
@@ -213,10 +229,13 @@ class FirebaseAuthManager extends AuthManager
       );
 
   @override
-  Future<BaseAuthUser?> signInWithGoogle(BuildContext context) =>
+  Future<BaseAuthUser?> signInWithGoogle(
+    BuildContext context, {
+    Future<void> Function(String idToken)? beforeFirebaseSignIn,
+  }) =>
       _signInOrCreateAccount(
         context,
-        googleSignInFunc,
+        () => googleSignInFunc(beforeFirebaseSignIn: beforeFirebaseSignIn),
         'GOOGLE',
         roleHint: Roles.joueur,
       );

@@ -17,6 +17,7 @@ const {
   trackMonthlyChallengesParticipation,
   normalizeMonthlyChallengeConfig,
   validateMonthlyChallengeConfig,
+  getParisDayKey,
 } = require("../monthly_challenge.js");
 
 if (!admin.apps.length) {
@@ -37,6 +38,16 @@ async function clearFirestore() {
 function timestampFromIso(isoString) {
   return admin.firestore.Timestamp.fromDate(new Date(isoString));
 }
+
+test("heure d'été Paris : la journée civile reste stable autour du passage de mars", () => {
+  assert.equal(getParisDayKey(new Date("2026-03-29T00:30:00.000Z")), "2026-03-29");
+  assert.equal(getParisDayKey(new Date("2026-03-29T22:30:00.000Z")), "2026-03-30");
+});
+
+test("heure d'hiver Paris : la journée civile reste stable autour du passage d'octobre", () => {
+  assert.equal(getParisDayKey(new Date("2026-10-25T00:30:00.000Z")), "2026-10-25");
+  assert.equal(getParisDayKey(new Date("2026-10-25T23:30:00.000Z")), "2026-10-26");
+});
 
 async function seedUser(uid, data = {}) {
   await firestore.collection("users").doc(uid).set({
@@ -247,6 +258,8 @@ test("E2E periode moderne : attendance et merchant comptent tout jeu, tirent et 
     enseigne_name: "La Cocotte",
     prize_title: "Lot La Cocotte",
   };
+  // The partner shop and its merchant: the lot is collected there.
+  await firestore.doc("enseignes/merchant-1").set({name: "La Cocotte", owner_id: firestore.doc("users/cocotte-owner")});
   const now = timestampFromIso("2026-09-06T22:00:00.000Z");
   const attendanceResult = await drawWinnerForMonthlyChallenge(attendance, "test");
   const merchantResult = await drawWinnerForMonthlyChallenge(merchant, "test");
@@ -254,6 +267,10 @@ test("E2E periode moderne : attendance et merchant comptent tout jeu, tirent et 
   assert.equal(merchantResult.status, "completed");
   assert.notEqual(attendanceResult.prizeId, merchantResult.prizeId);
   assert.equal((await firestore.collection("prizes").doc(merchantResult.prizeId).get()).data()?.name, "Lot La Cocotte");
+  const merchantPrize = (await firestore.collection("prizes").doc(merchantResult.prizeId).get()).data();
+  assert.equal(merchantPrize.fulfillment_type, "merchant");
+  assert.equal(merchantPrize.owner_id.path, "users/cocotte-owner");
+  assert.equal((await firestore.collection("prizes").doc(attendanceResult.prizeId).get()).data().fulfillment_type, "platform");
   assert.equal((await firestore.collection("users").doc(merchantResult.winnerUid).collection("my_lots").doc(merchantResult.prizeId).get()).exists, true);
   assert.equal((await drawWinnerForMonthlyChallenge(attendance, "retry")).status, "already_completed");
   assert.equal((await drawWinnerForMonthlyChallenge(merchant, "retry")).status, "already_completed");
@@ -566,16 +583,19 @@ test("changement de target_days apres demarrage ne retro-qualifie pas", async ()
 });
 
 test("tirage avant draw_date refuse", async () => {
+  // Relative to the real clock: a fixed date ends up in the past and the
+  // draw is then legitimately allowed.
+  const futureDrawDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
   await seedConfig({
     month: "2026-08",
-    drawDate: "2026-10-01T09:00:00.000Z",
+    drawDate: futureDrawDate,
   });
   await seedUser("u1");
 
   await assert.rejects(
     () => drawWinnerForMonthlyChallenge(buildConfigForDraw({
       month: "2026-08",
-      drawDate: "2026-10-01T09:00:00.000Z",
+      drawDate: futureDrawDate,
     }), "too-early"),
     (error) => error.code === "failed-precondition",
   );

@@ -1,9 +1,10 @@
-﻿import '/auth/firebase_auth/auth_util.dart';
+import '/auth/firebase_auth/auth_util.dart';
 import '/backend/backend.dart';
 import '/components/custom_nav_bar_joueur_widget.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/flutter_flow/flutter_flow_widgets.dart';
+import '/utils/main_prize_ticket_presentation.dart';
 import '/utils/share_links.dart';
 import '/widgets/proxiplay_network_image.dart';
 import '/widgets/tap_feedback.dart';
@@ -13,11 +14,16 @@ import '/custom_code/widgets/index.dart' as custom_widgets;
 import '/index.dart';
 import 'package:rive/rive.dart' hide Image, LinearGradient;
 import 'package:auto_size_text/auto_size_text.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:share_plus/share_plus.dart';
 import 'dart:math';
+import '/utils/partner_play_messages.dart';
+import '/utils/scratch_result_messages.dart';
+import '/utils/haptics.dart';
+import 'dart:async';
 import 'play_joueur_page_model.dart';
 export 'play_joueur_page_model.dart';
 
@@ -46,7 +52,12 @@ class PlayJoueurPageWidget extends StatefulWidget {
     this.attemptId,
     this.onGameScreenMounted,
     this.alreadyParticipatedToday = false,
+    this.isClassicPlay = false,
   });
+
+  /// True only when the caller knows this result comes from a classic play.
+  /// It gates the invitation only; it never grants an extra participation.
+  final bool isClassicPlay;
 
   final GamesRecord? game;
   final ResultParticipationGameStruct? resultParticipation;
@@ -78,26 +89,23 @@ class PlayJoueurPageWidget extends StatefulWidget {
 }
 
 class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
-  static const List<String> _messagesTirage = [
-    'Participation validée. Rendez-vous au tirage final !',
-    'Ta participation est enregistrée pour le tirage au sort.',
-    'Tu es bien inscrit(e) au tirage final, patience !',
-  ];
-
-  static const List<String> _messagesInstant = [
-    'Rien pour cette fois, retente ta chance demain !',
-    'La chance peut te sourire à chaque instant !',
-    'Une autre fois sûrement !',
-  ];
-
   late PlayJoueurPageModel _model;
   String? _resultMessage;
   String? _resultMessageBonus;
+  // Partner invitation after a losing scratch (null most of the time).
+  String? _partnerPlayMessage;
+  // The win haptic is played once per screen, whatever the rebuilds.
+  bool _winHapticPlayed = false;
   bool _isPreparingShare = false;
   bool _isShareDialogVisible = false;
   late String _preparedShareText;
 
   final scaffoldKey = GlobalKey<ScaffoldState>();
+
+  void _debugPartnerPlayTrace(String event, {required String detail}) {
+    if (!kDebugMode) return;
+    debugPrint('[PARTNER_PLAY_TRACE] event=$event $detail');
+  }
 
   bool hasMainPrize(GamesRecord game) {
     if (game.hasHasMainPrize()) {
@@ -140,14 +148,14 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
 
     final lowerBackendMessage = backendMessage.toLowerCase();
     final isAlreadyPlayedStatusMessage =
-        lowerBackendMessage.contains('dï¿½jï¿½ participï¿½') ||
+        lowerBackendMessage.contains('déjà participé') ||
             lowerBackendMessage.contains('deja participe');
     final isBackendStatusMessage = isAlreadyPlayedStatusMessage ||
         lowerBackendMessage.contains('plus de parties');
     if (isBackendStatusMessage) {
       if (isAlreadyPlayedStatusMessage) {
         const normalizedAlreadyPlayedMessage =
-            'Vous avez dï¿½jï¿½ participï¿½ ï¿½ ce jeu.';
+            'Vous avez déjà participé à ce jeu.';
         _logPlayPageTrace(
           'play_page_resolve_display_message_return',
           detail:
@@ -163,13 +171,13 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
     }
 
     final game = widget.game;
-    final mainPrize = game != null && hasMainPrize(game);
-    final messages = mainPrize ? _messagesTirage : _messagesInstant;
+    final mainPrize =
+        game != null && game.hasHasMainPrize() && game.hasMainPrize;
+    final messages = lossMessagePool(hasMainPrize: mainPrize);
     final pickedMessage = _pickDisplayMessage(messages);
     _logPlayPageTrace(
       'play_page_resolve_display_message_return',
-      detail:
-          'reason=random_pool mainPrize=$mainPrize value=$pickedMessage',
+      detail: 'reason=random_pool mainPrize=$mainPrize value=$pickedMessage',
     );
     return pickedMessage;
   }
@@ -223,7 +231,7 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
                     const SizedBox(width: 12.0),
                     Flexible(
                       child: Text(
-                        'Prï¿½paration du partage...',
+                        'Préparation du partage...',
                         style: FlutterFlowTheme.of(context).bodyMedium.override(
                               font: GoogleFonts.inter(
                                 fontWeight: FontWeight.w600,
@@ -374,13 +382,13 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
     output = output.replaceAll(
         RegExp(r'[^\u0009\u000A\u000D\u0020-\u007E\u00A0-\u00FF\u20AC]'), '');
     output = output.replaceAll(RegExp(r'\s+'), ' ');
-    output = output.replaceFirst(RegExp(r'^[^A-Za-zï¿½-ï¿½ï¿½-ï¿½ï¿½-ï¿½0-9]+'), '');
+    output = output.replaceFirst(RegExp(r'^[^A-Za-zÀ-ÖØ-öø-ÿ0-9]+'), '');
     return output.trim();
   }
 
   String _tryDecodeMojibake(String input) {
     final hasMojibakeMarkers =
-        input.contains('ï¿½') || input.contains('ï¿½') || input.contains('ï¿½');
+        input.contains('Ã') || input.contains('Â') || input.contains('â');
     if (!hasMojibakeMarkers) {
       return input;
     }
@@ -456,14 +464,11 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
     return value[0].toUpperCase() + value.substring(1).toLowerCase();
   }
 
-  void _logPlayPageTrace(String stage, {String? detail}) {
-  }
+  void _logPlayPageTrace(String stage, {String? detail}) {}
 
-  void _logPlayPagePop(String reason) {
-  }
+  void _logPlayPagePop(String reason) {}
 
-  void _logPlayPageDispose() {
-  }
+  void _logPlayPageDispose() {}
 
   @override
   void initState() {
@@ -547,6 +552,12 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
 
     final rewardText = _resultMessage ?? '';
     final rewardTextBonus = _resultMessageBonus ?? '';
+    // The scratch card already owns the visual slot for a real bonus. An
+    // invitation is complementary information, so it may use that same slot
+    // only when it cannot hide a server-confirmed bonus.
+    final secondaryRevealText = rewardTextBonus.isNotEmpty
+        ? rewardTextBonus
+        : (_model.cardReveal ? _partnerPlayMessage ?? '' : '');
     final lowerBackendMessage =
         (widget.resultParticipation?.message ?? '').trim().toLowerCase();
     // Le flag explicite (transmis par l'appelant depuis la reponse de
@@ -556,7 +567,7 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
     // par texte ci-dessous ne sert que de filet de securite si jamais ce
     // flag n'est pas transmis par un appelant.
     final isAlreadyPlayedStatus = widget.alreadyParticipatedToday ||
-        lowerBackendMessage.contains('dï¿½jï¿½ participï¿½') ||
+        lowerBackendMessage.contains('déjà participé') ||
         lowerBackendMessage.contains('deja participe');
     final hasMainPrizeGame =
         widget.game != null ? hasMainPrize(widget.game!) : false;
@@ -633,7 +644,8 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
                           ),
                           color: FlutterFlowTheme.of(context).primary,
                           onPressed: () async {
-                            _logPlayPagePop('appbar_back_button_context.safePop');
+                            _logPlayPagePop(
+                                'appbar_back_button_context.safePop');
                             context.safePop();
                           },
                         ),
@@ -983,8 +995,7 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
                                             width: MediaQuery.sizeOf(context)
                                                     .width *
                                                 1.0,
-                                            padding:
-                                                const EdgeInsets.all(24.0),
+                                            padding: const EdgeInsets.all(24.0),
                                             decoration: BoxDecoration(
                                               color: const Color(0xFFF5F5F5),
                                               borderRadius:
@@ -998,15 +1009,14 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
                                                   textAlign: TextAlign.center,
                                                   style: TextStyle(
                                                     fontSize: 16.0,
-                                                    fontWeight:
-                                                        FontWeight.w600,
+                                                    fontWeight: FontWeight.w600,
                                                     color: Colors.black87,
                                                   ),
                                                 ),
                                                 if (widget.game != null)
                                                   FutureBuilder<QuerySnapshot>(
-                                                    future: widget.game!
-                                                        .reference
+                                                    future: widget
+                                                        .game!.reference
                                                         .collection(
                                                             'participants')
                                                         .where('user_id',
@@ -1019,24 +1029,36 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
                                                           snapshot.data?.docs
                                                                   .length ??
                                                               0;
-                                                      if (ticketCount <= 0) {
+                                                      final showTicketCount =
+                                                          shouldShowMainPrizeTicket(
+                                                        hasMainPrize: widget
+                                                                .game!
+                                                                .hasHasMainPrize()
+                                                            ? widget.game!
+                                                                .hasMainPrize
+                                                            : null,
+                                                      );
+                                                      if (ticketCount <= 0 ||
+                                                          !showTicketCount) {
                                                         return const SizedBox
                                                             .shrink();
                                                       }
                                                       return Padding(
                                                         padding:
                                                             const EdgeInsets
-                                                                .only(
-                                                                top: 8.0),
+                                                                .only(top: 8.0),
                                                         child: Text(
-                                                          '🎫 $ticketCount ${ticketCount > 1 ? 'tickets validés' : 'ticket validé'}',
-                                                          style: const TextStyle(
-                                                              fontSize: 15.0,
-                                                              fontWeight:
-                                                                  FontWeight
-                                                                      .w500,
-                                                              color: Colors
-                                                                  .black54),
+                                                          mainPrizeTicketLabel(
+                                                              ticketCount),
+                                                          style:
+                                                              const TextStyle(
+                                                                  fontSize:
+                                                                      15.0,
+                                                                  fontWeight:
+                                                                      FontWeight
+                                                                          .w500,
+                                                                  color: Colors
+                                                                      .black54),
                                                         ),
                                                       );
                                                     },
@@ -1069,7 +1091,7 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
                                                   rewardImageUrl:
                                                       widget.game!.photo,
                                                   rewardTextBonus:
-                                                      rewardTextBonus,
+                                                      secondaryRevealText,
                                                   onScratchStart: () {
                                                     _logPlayPageTrace(
                                                       'scratch_card_onScratchStart',
@@ -1093,6 +1115,33 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
                                                           'isWin=${widget.resultParticipation?.isWin == true}',
                                                     );
                                                     _model.cardReveal = true;
+                                                    // A server-confirmed bonus (currently the
+                                                    // three additional plays) deserves the same
+                                                    // positive feedback as a prize, without
+                                                    // turning it into a prize win in the UI.
+                                                    final hasPositiveBonus =
+                                                        rewardTextBonus
+                                                            .trim()
+                                                            .isNotEmpty;
+                                                    if (kDebugMode) {
+                                                      debugPrint(
+                                                        '[WIN_HAPTIC_TRACE] event=reveal_evaluated isWin=${widget.resultParticipation?.isWin == true} hasPositiveBonus=$hasPositiveBonus alreadyPlayed=$_winHapticPlayed',
+                                                      );
+                                                    }
+                                                    if ((widget.resultParticipation
+                                                                    ?.isWin ==
+                                                                true ||
+                                                            hasPositiveBonus) &&
+                                                        !_winHapticPlayed) {
+                                                      _winHapticPlayed = true;
+                                                      if (kDebugMode) {
+                                                        debugPrint(
+                                                          '[WIN_HAPTIC_TRACE] event=win_haptic_requested cause=${hasPositiveBonus ? 'server_bonus' : 'instant_prize'}',
+                                                        );
+                                                      }
+                                                      unawaited(
+                                                          triggerWinHaptic());
+                                                    }
                                                     if (widget
                                                             .resultParticipation
                                                             ?.isWin ==
@@ -1119,6 +1168,49 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
                                                     } else {
                                                       _model.isWin = false;
                                                       safeSetState(() {});
+                                                      // About one real losing classic scratch out of
+                                                      // three: a short invitation to scan the shop QR.
+                                                      // Its availability never changes this message.
+                                                      final invitationEligible =
+                                                          mayInviteToShopQr(
+                                                        isClassicPlay: widget
+                                                            .isClassicPlay,
+                                                        isWin: false,
+                                                        isReplay:
+                                                            isAlreadyPlayedStatus,
+                                                      );
+                                                      _debugPartnerPlayTrace(
+                                                        'eligibility',
+                                                        detail:
+                                                            'eligible=$invitationEligible isClassicPlay=${widget.isClassicPlay} isReplay=$isAlreadyPlayedStatus isWin=false',
+                                                      );
+                                                      if (invitationEligible) {
+                                                        final partnerMessage =
+                                                            await nextPartnerPlayMessage();
+                                                        _debugPartnerPlayTrace(
+                                                          'selection_result',
+                                                          detail:
+                                                              'selected=${partnerMessage != null}',
+                                                        );
+                                                        if (mounted &&
+                                                            partnerMessage !=
+                                                                null) {
+                                                          safeSetState(() =>
+                                                              _partnerPlayMessage =
+                                                                  partnerMessage);
+                                                          _debugPartnerPlayTrace(
+                                                            'widget_value_scheduled',
+                                                            detail:
+                                                                'hasInvitation=true hasServerBonus=${rewardTextBonus.isNotEmpty}',
+                                                          );
+                                                        } else if (!mounted) {
+                                                          _debugPartnerPlayTrace(
+                                                            'widget_value_skipped',
+                                                            detail:
+                                                                'reason=page_unmounted',
+                                                          );
+                                                        }
+                                                      }
                                                     }
                                                     _logPlayPageTrace(
                                                       'scratch_card_setCardRevealed_exit',
@@ -1584,7 +1676,7 @@ class _PlayJoueurPageWidgetState extends State<PlayJoueurPageWidget> {
                                                       .routeName);
                                             },
                                             text: isAlreadyPlayedStatus
-                                                ? 'Retour ï¿½ l\'accueil'
+                                                ? 'Retour à l\'accueil'
                                                 : 'Revenez demain',
                                             options: FFButtonOptions(
                                               width: double.infinity,

@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
 
+import 'account_deletion.dart';
 import 'base_auth_user_provider.dart';
 import '/backend/schema/enums/enums.dart';
 
 abstract class AuthManager {
   Future signOut();
-  Future deleteUser(BuildContext context);
+  Future<AccountDeletionOutcome> deleteUser(BuildContext context);
   Future updateEmail({required String email, required BuildContext context});
   Future resetPassword({required String email, required BuildContext context});
   Future sendEmailVerification() async => currentUser?.sendEmailVerification();
@@ -13,11 +14,14 @@ abstract class AuthManager {
 }
 
 mixin EmailSignInManager on AuthManager {
+  /// [roleHint] creates the profile with this role if it does not exist yet
+  /// (sign-in right after a server-side signup with a code).
   Future<BaseAuthUser?> signInWithEmail(
     BuildContext context,
     String email,
-    String password,
-  );
+    String password, {
+    Roles? roleHint,
+  });
 
   Future<BaseAuthUser?> createAccountWithEmail(
     BuildContext context,
@@ -36,7 +40,10 @@ mixin AppleSignInManager on AuthManager {
 }
 
 mixin GoogleSignInManager on AuthManager {
-  Future<BaseAuthUser?> signInWithGoogle(BuildContext context);
+  Future<BaseAuthUser?> signInWithGoogle(
+    BuildContext context, {
+    Future<void> Function(String idToken)? beforeFirebaseSignIn,
+  });
 }
 
 mixin JwtSignInManager on AuthManager {

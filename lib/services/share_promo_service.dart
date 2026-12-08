@@ -26,6 +26,18 @@ class SharePromoService {
     return SharePromoStateViewModel.fromMap(data);
   }
 
+  /// Records the referral bonus congratulation as presented, for every
+  /// device of the account (idempotent on the server).
+  Future<void> acknowledgeReferralBonusNotice(String referralId) async {
+    await _call('acknowledgeReferralBonusNotice', {'referralId': referralId});
+  }
+
+  /// Same, for a referral game ticket confirmation.
+  Future<void> acknowledgeReferralTicketNotice(String referralId) async {
+    await _call('acknowledgeReferralBonusNotice',
+        {'referralId': referralId, 'kind': 'ticket'});
+  }
+
   Future<Map<String, dynamic>> createReferral({
     required String shareChannel,
     String? inviteeContact,
@@ -38,6 +50,34 @@ class SharePromoService {
       'createdFromDeviceId': createdFromDeviceId,
       'metadata': metadata ?? <String, dynamic>{},
     });
+  }
+
+  Future<void> createReferralEmailAccount({
+    required String email,
+    required String password,
+    required String inviteCode,
+    required String requestId,
+  }) async {
+    await _call('createReferralEmailAccount', {
+      'email': email,
+      'password': password,
+      'inviteCode': inviteCode,
+      'requestId': requestId,
+    });
+  }
+
+  /// Google signup with a referral code, called with the Google ID token
+  /// before the Firebase sign-in. Returns the server status: accepted,
+  /// existing_account or refused.
+  Future<String> createReferralGoogleAccount({
+    required String idToken,
+    required String inviteCode,
+  }) async {
+    final data = await _call('createReferralGoogleAccount', {
+      'idToken': idToken,
+      'inviteCode': inviteCode,
+    });
+    return '${data['status'] ?? ''}';
   }
 
   Future<Map<String, dynamic>> registerReferralAcceptance({

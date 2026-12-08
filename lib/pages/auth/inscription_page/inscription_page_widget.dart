@@ -1,5 +1,6 @@
 import '/auth/firebase_auth/auth_util.dart';
 import '/auth/firebase_auth/account_routing.dart';
+import '/auth/firebase_auth/google_auth.dart';
 import '/auth/user_profile/user_profile_completion.dart';
 import '/backend/backend.dart';
 import '/backend/schema/enums/enums.dart';
@@ -9,8 +10,17 @@ import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/flutter_flow/flutter_flow_widgets.dart';
 import '/index.dart';
+import '/services/merchant_referral_service.dart';
 import '/services/share_promo_service.dart';
+import '/services/referral_signup_error.dart';
+import '/utils/merchant_referral_utils.dart';
+import '/utils/referral_link_logic.dart';
+import '/components/signup_progress_indicator.dart';
 import 'package:cloud_functions/cloud_functions.dart';
+import 'dart:convert';
+import 'package:crypto/crypto.dart' as crypto;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:flutter/material.dart';
@@ -21,10 +31,16 @@ import 'inscription_page_model.dart';
 export 'inscription_page_model.dart';
 
 class InscriptionPageWidget extends StatefulWidget {
-  const InscriptionPageWidget({super.key});
+  const InscriptionPageWidget({super.key, this.initialRole});
 
   static String routeName = 'InscriptionPage';
   static String routePath = 'inscriptionPage';
+
+  /// Pre-selects the "Professionnel" tab when a prospective merchant is
+  /// routed here directly (e.g. a "Créer un compte" entry point
+  /// on the login screen), instead of always defaulting to "Joueur". Has
+  /// no effect on the player signup flow when left unset.
+  final Roles? initialRole;
 
   @override
   State<InscriptionPageWidget> createState() => _InscriptionPageWidgetState();
@@ -34,10 +50,15 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
     with TickerProviderStateMixin {
   late InscriptionPageModel _model;
   final SharePromoService _sharePromoService = SharePromoService();
+  final MerchantReferralService _merchantReferralService = MerchantReferralService();
   bool _isApplyingPendingReferralCode = false;
   bool _isSubmittingPlayerSignup = false;
   bool _isSubmittingMerchantSignup = false;
+  // app_config/merchant_referral.enabled; null until loaded or on error
+  // (field hidden, see shouldShowMerchantSignupCodeField).
+  bool? _merchantReferralEnabled;
   bool _showEmailForm = false;
+  bool _isGoogleSignupInProgress = false;
   AutovalidateMode _playerAutovalidateMode = AutovalidateMode.disabled;
   AutovalidateMode _merchantAutovalidateMode = AutovalidateMode.disabled;
   String? _lastAppliedReferralGuardKey;
@@ -54,10 +75,13 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
 
     logFirebaseEvent('screen_view',
         parameters: {'screen_name': 'InscriptionPage'});
+    if (widget.initialRole == Roles.commercant) {
+      _model.userType = Roles.commercant;
+    }
     _model.tabBarController = TabController(
       vsync: this,
       length: 2,
-      initialIndex: 0,
+      initialIndex: widget.initialRole == Roles.commercant ? 1 : 0,
     )..addListener(() => safeSetState(() {}));
 
     _model.emailAddressJoueurTextController ??= TextEditingController();
@@ -72,6 +96,8 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
       text: _initialReferralCodeValue,
     );
     _model.referralCodeJoueurFocusNode ??= FocusNode();
+    // A referral link received while this page is open fills the field too.
+    FFAppState().addListener(_syncReferralCodeField);
 
     _model.emailAddressCommercantTextController ??= TextEditingController();
     _model.emailAddressCommercantFocusNode ??= FocusNode();
@@ -81,10 +107,10 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
 
     _model.passwordConfirmCommercantTextController ??= TextEditingController();
     _model.passwordConfirmCommercantFocusNode ??= FocusNode();
-    _model.referralCodeCommercantTextController ??= TextEditingController(
-      text: _initialReferralCodeValue,
-    );
-    _model.referralCodeCommercantFocusNode ??= FocusNode();
+    // Never prefilled with a player referral code from a deep link.
+    _model.merchantSignupCodeTextController ??= TextEditingController();
+    _model.merchantSignupCodeFocusNode ??= FocusNode();
+    _loadMerchantReferralEnabled();
 
     animationsMap.addAll({
       'containerOnPageLoadAnimation': AnimationInfo(
@@ -164,9 +190,43 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
 
   @override
   void dispose() {
+    FFAppState().removeListener(_syncReferralCodeField);
     _model.dispose();
 
     super.dispose();
+  }
+
+  // The merchant code field only shows when the merchant referral program is
+  // enabled; a failed read keeps it hidden (signup without code unchanged).
+  Future<void> _loadMerchantReferralEnabled() async {
+    bool? enabled;
+    try {
+      final snapshot = await FirebaseFirestore.instance
+          .doc('app_config/merchant_referral')
+          .get();
+      enabled = snapshot.data()?['enabled'] as bool?;
+    } catch (_) {
+      enabled = null;
+    }
+    if (!mounted) return;
+    safeSetState(() => _merchantReferralEnabled = enabled);
+  }
+
+  void _syncReferralCodeField() {
+    final controller = _model.referralCodeJoueurTextController;
+    if (!mounted || controller == null) {
+      return;
+    }
+    final text = referralFieldSyncText(
+      fieldText: controller.text,
+      pendingCode: FFAppState().pendingReferralCode,
+    );
+    if (text != null) {
+      controller.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+    }
   }
 
   void _logGoogleSignup(String message) {}
@@ -225,14 +285,61 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
     return refreshedUserDoc;
   }
 
+  // One Google sign-in at a time, with a visible indicator while it runs.
   Future<void> _handleGooglePlayerSignup() async {
+    if (_isGoogleSignupInProgress) {
+      return;
+    }
+    safeSetState(() => _isGoogleSignupInProgress = true);
+    try {
+      await _runGooglePlayerSignup();
+    } finally {
+      if (mounted) {
+        safeSetState(() => _isGoogleSignupInProgress = false);
+      }
+    }
+  }
+
+  Future<void> _runGooglePlayerSignup() async {
     _logGoogleSignup('startGoogleSignupFlow');
-    GoRouter.of(context).prepareAuthEvent(true);
     _persistReferralCodeInput(
       _model.referralCodeJoueurTextController?.text ?? '',
     );
 
-    final user = await authManager.signInWithGoogle(context);
+    // With a code, the server creates the Google account itself before the
+    // app signs in, and Firebase says whether the account is new: a referral
+    // only ever counts for an account created by this signup. Without a code
+    // the Google sign-in is unchanged.
+    final referralCode = FFAppState().pendingReferralCode.trim();
+    String? referralNotice;
+    GoRouter.of(context).prepareAuthEvent(true);
+    final BaseAuthUser? user;
+    try {
+      user = await authManager.signInWithGoogle(
+        context,
+        beforeFirebaseSignIn: referralCode.isEmpty
+            ? null
+            : (idToken) async {
+                final status =
+                    await _sharePromoService.createReferralGoogleAccount(
+                  idToken: idToken,
+                  inviteCode: referralCode,
+                );
+                referralNotice = googleReferralNotice(status);
+                FFAppState().update(() {
+                  FFAppState().clearPendingReferralCode();
+                });
+              },
+      );
+    } on GoogleSignInInterrupted catch (interruption) {
+      // Nothing was signed in: the code stays filled in for a retry.
+      _logGoogleSignup('googleReferralSignupInterrupted');
+      final cause = interruption.cause;
+      _showReferralErrorMessage(cause is FirebaseFunctionsException
+          ? googleReferralErrorMessage(cause.code, cause.details)
+          : googleReferralErrorMessage('', null));
+      return;
+    }
     if (user == null || !context.mounted) {
       if (mounted) {
         _showGoogleSignupFailedMessage();
@@ -268,11 +375,8 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
       return;
     }
 
-    final referralApplied = await _applyPendingReferralCodeIfNeeded();
-    if (!referralApplied && (_lastReferralErrorMessage ?? '').isNotEmpty) {
-      _showReferralErrorMessage(
-        _lastReferralErrorMessage!,
-      );
+    if (referralNotice != null) {
+      _showReferralErrorMessage(referralNotice!);
     }
 
     if (!mounted) {
@@ -389,7 +493,17 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
 
     try {
       await refreshCurrentUserDocument();
-    } catch (_) {}
+    } catch (_) {
+      return false;
+    }
+
+    // Ne navigue que si le document existe vraiment desormais : sinon
+    // InscriptionInformationsPageWidget ecrirait sur un document absent
+    // (set() sans uid traite comme une creation, refusee par les regles),
+    // reproduisant le meme blocage sous une autre page.
+    if (currentUserDocument == null) {
+      return false;
+    }
 
     if (!mounted) {
       return true;
@@ -454,6 +568,9 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
   }
 
   void _openPlayerEmailForm() {
+    if (_isGoogleSignupInProgress) {
+      return;
+    }
     safeSetState(() {
       _showEmailForm = true;
       _playerAutovalidateMode = AutovalidateMode.disabled;
@@ -606,11 +723,63 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
     );
   }
 
+  // Asked before the signup method is chosen, so a Google signup can be
+  // referred too. Shares the e-mail form controller (never shown together).
+  Widget _buildEntryReferralCodeField() {
+    final theme = FlutterFlowTheme.of(context);
+    OutlineInputBorder border(Color color) => OutlineInputBorder(
+          borderSide: BorderSide(color: color, width: 2.0),
+          borderRadius: BorderRadius.circular(12.0),
+        );
+    return Padding(
+      padding: const EdgeInsetsDirectional.fromSTEB(0.0, 0.0, 0.0, 16.0),
+      child: TextFormField(
+        key: const ValueKey('entry-referral-code'),
+        controller: _model.referralCodeJoueurTextController,
+        focusNode: _model.referralCodeJoueurFocusNode,
+        autocorrect: false,
+        enableSuggestions: false,
+        textCapitalization: TextCapitalization.characters,
+        onChanged: _persistReferralCodeInput,
+        decoration: InputDecoration(
+          labelText: 'Code de parrainage (facultatif)',
+          helperText: 'À saisir avant de continuer avec Google ou par e-mail.',
+          helperMaxLines: 2,
+          labelStyle: theme.labelMedium.override(
+            font: GoogleFonts.inter(),
+            color: theme.fieldText,
+            letterSpacing: 0.0,
+          ),
+          enabledBorder: border(const Color(0x00000000)),
+          focusedBorder: border(theme.primary),
+          errorBorder: border(theme.error),
+          focusedErrorBorder: border(theme.error),
+          filled: true,
+          fillColor: theme.fieldBg,
+          contentPadding: const EdgeInsets.all(24.0),
+        ),
+        style: theme.bodyMedium.override(
+          font: GoogleFonts.inter(),
+          color: theme.primaryText,
+          letterSpacing: 0.0,
+        ),
+      ),
+    );
+  }
+
+  // The referral code is entered only here, on the entry screen (it serves
+  // Google and the e-mail signup alike). The e-mail form neither asks nor
+  // recalls it; "Retour" comes back here to change it. Kept in FFAppState and
+  // read when the account is created.
   Widget _buildPlayerEntryButtons() {
     return Padding(
       padding: const EdgeInsetsDirectional.fromSTEB(0.0, 0.0, 0.0, 16.0),
       child: Column(
         children: [
+          _buildEntryReferralCodeField(),
+          if (_isGoogleSignupInProgress)
+            const SignupProgressIndicator(message: 'Connexion avec Google…')
+          else
           FFButtonWidget(
             onPressed: () async {
               if (_model.checkboxJoueurValue != true) {
@@ -1560,160 +1729,6 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                                     0.0,
                                                                     0.0,
                                                                     16.0),
-                                                            child: SizedBox(
-                                                              width: double
-                                                                  .infinity,
-                                                              child:
-                                                                  TextFormField(
-                                                                controller: _model
-                                                                    .referralCodeJoueurTextController,
-                                                                focusNode: _model
-                                                                    .referralCodeJoueurFocusNode,
-                                                                autofocus:
-                                                                    false,
-                                                                autocorrect:
-                                                                    false,
-                                                                enableSuggestions:
-                                                                    false,
-                                                                textCapitalization:
-                                                                    TextCapitalization
-                                                                        .characters,
-                                                                decoration:
-                                                                    InputDecoration(
-                                                                  labelText:
-                                                                      'Code de parrainage (facultatif)',
-                                                                  labelStyle: FlutterFlowTheme.of(
-                                                                          context)
-                                                                      .labelMedium
-                                                                      .override(
-                                                                        font: GoogleFonts
-                                                                            .inter(
-                                                                          fontWeight: FlutterFlowTheme.of(context)
-                                                                              .labelMedium
-                                                                              .fontWeight,
-                                                                          fontStyle: FlutterFlowTheme.of(context)
-                                                                              .labelMedium
-                                                                              .fontStyle,
-                                                                        ),
-                                                                        color: FlutterFlowTheme.of(context)
-                                                                            .fieldText,
-                                                                        letterSpacing:
-                                                                            0.0,
-                                                                        fontWeight: FlutterFlowTheme.of(context)
-                                                                            .labelMedium
-                                                                            .fontWeight,
-                                                                        fontStyle: FlutterFlowTheme.of(context)
-                                                                            .labelMedium
-                                                                            .fontStyle,
-                                                                      ),
-                                                                  enabledBorder:
-                                                                      OutlineInputBorder(
-                                                                    borderSide:
-                                                                        const BorderSide(
-                                                                      color: Color(
-                                                                          0x00000000),
-                                                                      width:
-                                                                          2.0,
-                                                                    ),
-                                                                    borderRadius:
-                                                                        BorderRadius.circular(
-                                                                            12.0),
-                                                                  ),
-                                                                  focusedBorder:
-                                                                      OutlineInputBorder(
-                                                                    borderSide:
-                                                                        BorderSide(
-                                                                      color: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .primary,
-                                                                      width:
-                                                                          2.0,
-                                                                    ),
-                                                                    borderRadius:
-                                                                        BorderRadius.circular(
-                                                                            12.0),
-                                                                  ),
-                                                                  errorBorder:
-                                                                      OutlineInputBorder(
-                                                                    borderSide:
-                                                                        BorderSide(
-                                                                      color: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .error,
-                                                                      width:
-                                                                          2.0,
-                                                                    ),
-                                                                    borderRadius:
-                                                                        BorderRadius.circular(
-                                                                            12.0),
-                                                                  ),
-                                                                  focusedErrorBorder:
-                                                                      OutlineInputBorder(
-                                                                    borderSide:
-                                                                        BorderSide(
-                                                                      color: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .error,
-                                                                      width:
-                                                                          2.0,
-                                                                    ),
-                                                                    borderRadius:
-                                                                        BorderRadius.circular(
-                                                                            12.0),
-                                                                  ),
-                                                                  filled: true,
-                                                                  fillColor: FlutterFlowTheme.of(
-                                                                          context)
-                                                                      .fieldBg,
-                                                                  contentPadding:
-                                                                      const EdgeInsets
-                                                                          .all(
-                                                                          24.0),
-                                                                ),
-                                                                style: FlutterFlowTheme.of(
-                                                                        context)
-                                                                    .bodyMedium
-                                                                    .override(
-                                                                      font: GoogleFonts
-                                                                          .inter(
-                                                                        fontWeight: FlutterFlowTheme.of(context)
-                                                                            .bodyMedium
-                                                                            .fontWeight,
-                                                                        fontStyle: FlutterFlowTheme.of(context)
-                                                                            .bodyMedium
-                                                                            .fontStyle,
-                                                                      ),
-                                                                      color: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .primaryText,
-                                                                      letterSpacing:
-                                                                          0.0,
-                                                                      fontWeight: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .bodyMedium
-                                                                          .fontWeight,
-                                                                      fontStyle: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .bodyMedium
-                                                                          .fontStyle,
-                                                                    ),
-                                                                onChanged:
-                                                                    _persistReferralCodeInput,
-                                                                validator: _model
-                                                                    .referralCodeJoueurTextControllerValidator
-                                                                    .asValidator(
-                                                                        context),
-                                                              ),
-                                                            ),
-                                                          ),
-                                                          Padding(
-                                                            padding:
-                                                                const EdgeInsetsDirectional
-                                                                    .fromSTEB(
-                                                                    0.0,
-                                                                    0.0,
-                                                                    0.0,
-                                                                    16.0),
                                                             child: Row(
                                                               mainAxisSize:
                                                                   MainAxisSize
@@ -1896,8 +1911,10 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                                       0.0,
                                                                       0.0,
                                                                       16.0),
-                                                              child:
-                                                                  FFButtonWidget(
+                                                              child: _isSubmittingPlayerSignup
+                                                                ? const SignupProgressIndicator(
+                                                                    message: 'Création de votre compte…')
+                                                                : FFButtonWidget(
                                                                 onPressed:
                                                                     () async {
                                                                   if (_isSubmittingPlayerSignup) {
@@ -1961,21 +1978,29 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                                       'role=joueur pendingReferralCode='
                                                                       '${FFAppState().pendingReferralCode.isEmpty ? '<empty>' : FFAppState().pendingReferralCode}',
                                                                     );
-                                                                    final user =
-                                                                        await authManager
-                                                                            .createAccountWithEmail(
-                                                                      context,
-                                                                      _model
-                                                                          .emailAddressJoueurTextController
-                                                                          .text
-                                                                          .trim(),
-                                                                      _model
-                                                                          .passwordJoueurTextController
-                                                                          .text,
-                                                                      roleHint:
-                                                                          _model
-                                                                              .userType,
-                                                                    );
+                                                                    final email = _model.emailAddressJoueurTextController.text.trim();
+                                                                    final password = _model.passwordJoueurTextController.text;
+                                                                    final referralCode = FFAppState().pendingReferralCode.trim();
+                                                                    SharedPreferences? prefs;
+                                                                    String? opKey;
+                                                                    if (referralCode.isNotEmpty) {
+                                                                      prefs = await SharedPreferences.getInstance();
+                                                                      opKey = 'referral_signup_${crypto.sha256.convert(utf8.encode(email.toLowerCase() + '|' + referralCode))}';
+                                                                      final requestId = prefs.getString(opKey) ?? const Uuid().v4();
+                                                                      await prefs.setString(opKey, requestId);
+                                                                      await _sharePromoService.createReferralEmailAccount(
+                                                                        email: email, password: password,
+                                                                        inviteCode: referralCode, requestId: requestId,
+                                                                      );
+                                                                    }
+                                                                    if (!context.mounted) return;
+                                                                    final user = referralCode.isEmpty
+                                                                      ? await authManager.createAccountWithEmail(context, email, password, roleHint: _model.userType)
+                                                                      : await authManager.signInWithEmail(context, email, password, roleHint: Roles.joueur);
+                                                                    if (user != null && referralCode.isNotEmpty) {
+                                                                      await prefs!.remove(opKey!);
+                                                                      FFAppState().clearPendingReferralCode();
+                                                                    }
                                                                     if (user ==
                                                                         null) {
                                                                       return;
@@ -1987,41 +2012,41 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                                       return true;
                                                                     }());
 
-                                                                    try {
-                                                                      await UsersRecord
-                                                                          .collection
-                                                                          .doc(user
-                                                                              .uid)
-                                                                          .set(
-                                                                              createUsersRecordData(
-                                                                                uid: user.uid,
-                                                                                userRole: _model.userType,
-                                                                                profileCompleted: false,
-                                                                                profileSchemaVersion: kCurrentUserProfileSchemaVersion,
-                                                                              ),
-                                                                              SetOptions(merge: true));
-                                                                    } catch (_) {}
-
+                                                                    // Ni l'un ni l'autre des deux appels ci-dessous n'est
+                                                                    // dans un try/catch local : une exception ici (reseau,
+                                                                    // permission-denied...) doit remonter au catch englobant
+                                                                    // de ce bouton, qui tente une recuperation puis affiche
+                                                                    // un message clair -- un catch(_) {} local la rendait
+                                                                    // injoignable et laissait l'utilisateur avec un compte
+                                                                    // Auth cree mais sans document users/{uid} exploitable.
                                                                     final currentFirebaseUser =
                                                                         FirebaseAuth
                                                                             .instance
                                                                             .currentUser;
                                                                     if (currentFirebaseUser !=
                                                                         null) {
-                                                                      try {
-                                                                        await ensureUserDocumentInitialized(
-                                                                          currentFirebaseUser,
-                                                                          roleHint:
-                                                                              _model.userType,
-                                                                          authProvider:
-                                                                              'EMAIL',
-                                                                          source:
-                                                                              'email_signup_player',
-                                                                        );
-                                                                      } catch (_) {}
+                                                                      await ensureUserDocumentInitialized(
+                                                                        currentFirebaseUser,
+                                                                        roleHint:
+                                                                            _model.userType,
+                                                                        authProvider:
+                                                                            'EMAIL',
+                                                                        source:
+                                                                            'email_signup_player',
+                                                                      );
                                                                     } else {
                                                                       await refreshCurrentUserDocument();
                                                                     }
+                                                                    await UsersRecord
+                                                                        .collection
+                                                                        .doc(user
+                                                                            .uid)
+                                                                        .set(
+                                                                            createUsersRecordData(
+                                                                              profileCompleted: false,
+                                                                              profileSchemaVersion: kCurrentUserProfileSchemaVersion,
+                                                                            ),
+                                                                            SetOptions(merge: true));
 
                                                                     final referralApplied =
                                                                         await _applyPendingReferralCodeIfNeeded();
@@ -2045,11 +2070,27 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                                       ignoreRedirect:
                                                                           true,
                                                                     );
-                                                                  } catch (error) {
-                                                                    debugPrint(
-                                                                      'Player signup Firestore error: $error',
+                                                                  } on FirebaseFunctionsException catch (error) {
+                                                                    if (!mounted) return;
+                                                                    final explanation = describeReferralSignupError(error.code, error.details);
+                                                                    final goToLogin = await showDialog<bool>(
+                                                                      context: context,
+                                                                      builder: (dialogContext) => AlertDialog(
+                                                                        title: const Text('Inscription'),
+                                                                        content: Text(explanation.message),
+                                                                        actions: [
+                                                                          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Retour')),
+                                                                          TextButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Se connecter')),
+                                                                        ],
+                                                                      ),
                                                                     );
-                                                                    debugPrintStack();
+                                                                    if (goToLogin == true && mounted) {
+                                                                      if (explanation.accountCreated) FFAppState().clearPendingReferralCode();
+                                                                      context.goNamed(LoginPageWidget.routeName);
+                                                                    }
+                                                                  } catch (error) {
+                                                                    // Do not log signup request details.
+
                                                                     if (await _recoverCompletedEmailSignupIfPossible()) {
                                                                       return;
                                                                     }
@@ -2746,160 +2787,6 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                         width: double.infinity,
                                                         child: TextFormField(
                                                           controller: _model
-                                                              .referralCodeCommercantTextController,
-                                                          focusNode: _model
-                                                              .referralCodeCommercantFocusNode,
-                                                          autofocus: false,
-                                                          autocorrect: false,
-                                                          enableSuggestions:
-                                                              false,
-                                                          textCapitalization:
-                                                              TextCapitalization
-                                                                  .characters,
-                                                          decoration:
-                                                              InputDecoration(
-                                                            labelText:
-                                                                'Code de parrainage (facultatif)',
-                                                            labelStyle:
-                                                                FlutterFlowTheme.of(
-                                                                        context)
-                                                                    .labelMedium
-                                                                    .override(
-                                                                      font: GoogleFonts
-                                                                          .inter(
-                                                                        fontWeight: FlutterFlowTheme.of(context)
-                                                                            .labelMedium
-                                                                            .fontWeight,
-                                                                        fontStyle: FlutterFlowTheme.of(context)
-                                                                            .labelMedium
-                                                                            .fontStyle,
-                                                                      ),
-                                                                      color: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .fieldText,
-                                                                      letterSpacing:
-                                                                          0.0,
-                                                                      fontWeight: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .labelMedium
-                                                                          .fontWeight,
-                                                                      fontStyle: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .labelMedium
-                                                                          .fontStyle,
-                                                                    ),
-                                                            enabledBorder:
-                                                                OutlineInputBorder(
-                                                              borderSide:
-                                                                  const BorderSide(
-                                                                color: Color(
-                                                                    0x00000000),
-                                                                width: 2.0,
-                                                              ),
-                                                              borderRadius:
-                                                                  BorderRadius
-                                                                      .circular(
-                                                                          12.0),
-                                                            ),
-                                                            focusedBorder:
-                                                                OutlineInputBorder(
-                                                              borderSide:
-                                                                  BorderSide(
-                                                                color: FlutterFlowTheme.of(
-                                                                        context)
-                                                                    .primary,
-                                                                width: 2.0,
-                                                              ),
-                                                              borderRadius:
-                                                                  BorderRadius
-                                                                      .circular(
-                                                                          12.0),
-                                                            ),
-                                                            errorBorder:
-                                                                OutlineInputBorder(
-                                                              borderSide:
-                                                                  BorderSide(
-                                                                color: FlutterFlowTheme.of(
-                                                                        context)
-                                                                    .error,
-                                                                width: 2.0,
-                                                              ),
-                                                              borderRadius:
-                                                                  BorderRadius
-                                                                      .circular(
-                                                                          12.0),
-                                                            ),
-                                                            focusedErrorBorder:
-                                                                OutlineInputBorder(
-                                                              borderSide:
-                                                                  BorderSide(
-                                                                color: FlutterFlowTheme.of(
-                                                                        context)
-                                                                    .error,
-                                                                width: 2.0,
-                                                              ),
-                                                              borderRadius:
-                                                                  BorderRadius
-                                                                      .circular(
-                                                                          12.0),
-                                                            ),
-                                                            filled: true,
-                                                            fillColor:
-                                                                FlutterFlowTheme.of(
-                                                                        context)
-                                                                    .fieldBg,
-                                                            contentPadding:
-                                                                const EdgeInsets
-                                                                    .all(24.0),
-                                                          ),
-                                                          style: FlutterFlowTheme
-                                                                  .of(context)
-                                                              .bodyMedium
-                                                              .override(
-                                                                font:
-                                                                    GoogleFonts
-                                                                        .inter(
-                                                                  fontWeight: FlutterFlowTheme.of(
-                                                                          context)
-                                                                      .bodyMedium
-                                                                      .fontWeight,
-                                                                  fontStyle: FlutterFlowTheme.of(
-                                                                          context)
-                                                                      .bodyMedium
-                                                                      .fontStyle,
-                                                                ),
-                                                                color: FlutterFlowTheme.of(
-                                                                        context)
-                                                                    .primaryText,
-                                                                letterSpacing:
-                                                                    0.0,
-                                                                fontWeight: FlutterFlowTheme.of(
-                                                                        context)
-                                                                    .bodyMedium
-                                                                    .fontWeight,
-                                                                fontStyle: FlutterFlowTheme.of(
-                                                                        context)
-                                                                    .bodyMedium
-                                                                    .fontStyle,
-                                                              ),
-                                                          onChanged:
-                                                              _persistReferralCodeInput,
-                                                          validator: _model
-                                                              .referralCodeCommercantTextControllerValidator
-                                                              .asValidator(
-                                                                  context),
-                                                        ),
-                                                      ),
-                                                    ),
-                                                    Padding(
-                                                      padding:
-                                                          const EdgeInsetsDirectional
-                                                              .fromSTEB(0.0,
-                                                              0.0, 0.0, 16.0),
-                                                      child: SizedBox(
-                                                        width: double.infinity,
-                                                        child: TextFormField(
-                                                          controller: _model
                                                               .passwordConfirmCommercantTextController,
                                                           focusNode: _model
                                                               .passwordConfirmCommercantFocusNode,
@@ -3066,6 +2953,159 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                               .passwordConfirmCommercantTextControllerValidator
                                                               .asValidator(
                                                                   context),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    // Merchant referral program only (ambassador code, later partner codes),
+                                                    // checked by the server: never the player referral code (share_promo).
+                                                    // Hidden while the program is not enabled.
+                                                    if (shouldShowMerchantSignupCodeField(
+                                                        _merchantReferralEnabled))
+                                                    Padding(
+                                                      padding:
+                                                          const EdgeInsetsDirectional
+                                                              .fromSTEB(0.0,
+                                                              0.0, 0.0, 16.0),
+                                                      child: SizedBox(
+                                                        width: double.infinity,
+                                                        child: TextFormField(
+                                                          controller: _model
+                                                              .merchantSignupCodeTextController,
+                                                          focusNode: _model
+                                                              .merchantSignupCodeFocusNode,
+                                                          autofocus: false,
+                                                          autocorrect: false,
+                                                          enableSuggestions:
+                                                              false,
+                                                          textCapitalization:
+                                                              TextCapitalization
+                                                                  .characters,
+                                                          decoration:
+                                                              InputDecoration(
+                                                            labelText:
+                                                                'Code de parrainage ou partenaire (facultatif)',
+                                                            labelStyle:
+                                                                FlutterFlowTheme.of(
+                                                                        context)
+                                                                    .labelMedium
+                                                                    .override(
+                                                                      font: GoogleFonts
+                                                                          .inter(
+                                                                        fontWeight: FlutterFlowTheme.of(context)
+                                                                            .labelMedium
+                                                                            .fontWeight,
+                                                                        fontStyle: FlutterFlowTheme.of(context)
+                                                                            .labelMedium
+                                                                            .fontStyle,
+                                                                      ),
+                                                                      color: FlutterFlowTheme.of(
+                                                                              context)
+                                                                          .fieldText,
+                                                                      letterSpacing:
+                                                                          0.0,
+                                                                      fontWeight: FlutterFlowTheme.of(
+                                                                              context)
+                                                                          .labelMedium
+                                                                          .fontWeight,
+                                                                      fontStyle: FlutterFlowTheme.of(
+                                                                              context)
+                                                                          .labelMedium
+                                                                          .fontStyle,
+                                                                    ),
+                                                            enabledBorder:
+                                                                OutlineInputBorder(
+                                                              borderSide:
+                                                                  const BorderSide(
+                                                                color: Color(
+                                                                    0x00000000),
+                                                                width: 2.0,
+                                                              ),
+                                                              borderRadius:
+                                                                  BorderRadius
+                                                                      .circular(
+                                                                          12.0),
+                                                            ),
+                                                            focusedBorder:
+                                                                OutlineInputBorder(
+                                                              borderSide:
+                                                                  BorderSide(
+                                                                color: FlutterFlowTheme.of(
+                                                                        context)
+                                                                    .primary,
+                                                                width: 2.0,
+                                                              ),
+                                                              borderRadius:
+                                                                  BorderRadius
+                                                                      .circular(
+                                                                          12.0),
+                                                            ),
+                                                            errorBorder:
+                                                                OutlineInputBorder(
+                                                              borderSide:
+                                                                  BorderSide(
+                                                                color: FlutterFlowTheme.of(
+                                                                        context)
+                                                                    .error,
+                                                                width: 2.0,
+                                                              ),
+                                                              borderRadius:
+                                                                  BorderRadius
+                                                                      .circular(
+                                                                          12.0),
+                                                            ),
+                                                            focusedErrorBorder:
+                                                                OutlineInputBorder(
+                                                              borderSide:
+                                                                  BorderSide(
+                                                                color: FlutterFlowTheme.of(
+                                                                        context)
+                                                                    .error,
+                                                                width: 2.0,
+                                                              ),
+                                                              borderRadius:
+                                                                  BorderRadius
+                                                                      .circular(
+                                                                          12.0),
+                                                            ),
+                                                            filled: true,
+                                                            fillColor:
+                                                                FlutterFlowTheme.of(
+                                                                        context)
+                                                                    .fieldBg,
+                                                            contentPadding:
+                                                                const EdgeInsets
+                                                                    .all(24.0),
+                                                          ),
+                                                          style: FlutterFlowTheme
+                                                                  .of(context)
+                                                              .bodyMedium
+                                                              .override(
+                                                                font:
+                                                                    GoogleFonts
+                                                                        .inter(
+                                                                  fontWeight: FlutterFlowTheme.of(
+                                                                          context)
+                                                                      .bodyMedium
+                                                                      .fontWeight,
+                                                                  fontStyle: FlutterFlowTheme.of(
+                                                                          context)
+                                                                      .bodyMedium
+                                                                      .fontStyle,
+                                                                ),
+                                                                color: FlutterFlowTheme.of(
+                                                                        context)
+                                                                    .primaryText,
+                                                                letterSpacing:
+                                                                    0.0,
+                                                                fontWeight: FlutterFlowTheme.of(
+                                                                        context)
+                                                                    .bodyMedium
+                                                                    .fontWeight,
+                                                                fontStyle: FlutterFlowTheme.of(
+                                                                        context)
+                                                                    .bodyMedium
+                                                                    .fontStyle,
+                                                              ),
                                                         ),
                                                       ),
                                                     ),
@@ -3276,7 +3316,10 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                             const EdgeInsetsDirectional
                                                                 .fromSTEB(0.0,
                                                                 0.0, 0.0, 16.0),
-                                                        child: FFButtonWidget(
+                                                        child: _isSubmittingMerchantSignup
+                                                          ? const SignupProgressIndicator(
+                                                              message: 'Création de votre compte…')
+                                                          : FFButtonWidget(
                                                           onPressed: () async {
                                                             if (_isSubmittingMerchantSignup) {
                                                               return;
@@ -3320,36 +3363,60 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                               );
                                                               return;
                                                             }
-                                                            _persistReferralCodeInput(
-                                                              _model.referralCodeCommercantTextController
-                                                                      ?.text ??
-                                                                  '',
-                                                            );
 
                                                             safeSetState(() {
                                                               _isSubmittingMerchantSignup =
                                                                   true;
                                                             });
                                                             try {
-                                                              debugPrint(
-                                                                '[ReferralDebug][Signup] beforeCreateAccount '
-                                                                'role=commercant pendingReferralCode='
-                                                                '${FFAppState().pendingReferralCode.isEmpty ? '<empty>' : FFAppState().pendingReferralCode}',
-                                                              );
-                                                              final user =
-                                                                  await authManager
-                                                                      .createAccountWithEmail(
-                                                                context,
-                                                                _model
-                                                                    .emailAddressCommercantTextController
-                                                                    .text
-                                                                    .trim(),
-                                                                _model
-                                                                    .passwordCommercantTextController
-                                                                    .text,
-                                                                roleHint: _model
-                                                                    .userType,
-                                                              );
+                                                              final merchantEmail = _model
+                                                                  .emailAddressCommercantTextController
+                                                                  .text
+                                                                  .trim();
+                                                              final merchantPassword = _model
+                                                                  .passwordCommercantTextController
+                                                                  .text;
+                                                              // Merchant referral program only: with a code
+                                                              // the server checks it, creates the account and
+                                                              // records the link. Same request id on every
+                                                              // retry, so a valid code is never lost.
+                                                              // Field hidden (program off or config unreadable):
+                                                              // no code sent, the signup without code applies.
+                                                              final merchantCode = merchantSignupCodeToSubmit(
+                                                                  _model.merchantSignupCodeTextController?.text,
+                                                                  fieldVisible: shouldShowMerchantSignupCodeField(
+                                                                      _merchantReferralEnabled));
+                                                              SharedPreferences? merchantPrefs;
+                                                              String? merchantOpKey;
+                                                              if (merchantCode.isNotEmpty) {
+                                                                merchantPrefs = await SharedPreferences.getInstance();
+                                                                merchantOpKey = 'merchant_signup_${crypto.sha256.convert(utf8.encode('${merchantEmail.toLowerCase()}|$merchantCode'))}';
+                                                                final requestId = merchantPrefs.getString(merchantOpKey) ?? const Uuid().v4();
+                                                                await merchantPrefs.setString(merchantOpKey, requestId);
+                                                                try {
+                                                                  await _merchantReferralService.createMerchantAccountWithReferral(
+                                                                    email: merchantEmail,
+                                                                    password: merchantPassword,
+                                                                    code: merchantCode,
+                                                                    requestId: requestId,
+                                                                  );
+                                                                } on FirebaseFunctionsException catch (error) {
+                                                                  _showReferralErrorMessage(
+                                                                      merchantSignupCodeErrorMessage(error.code, error.details));
+                                                                  return;
+                                                                }
+                                                              }
+                                                              if (!context.mounted) return;
+                                                              final user = merchantCode.isEmpty
+                                                                  ? await authManager.createAccountWithEmail(
+                                                                      context, merchantEmail, merchantPassword,
+                                                                      roleHint: _model.userType)
+                                                                  : await authManager.signInWithEmail(
+                                                                      context, merchantEmail, merchantPassword,
+                                                                      roleHint: Roles.commercant);
+                                                              if (user != null && merchantCode.isNotEmpty) {
+                                                                await merchantPrefs!.remove(merchantOpKey!);
+                                                              }
                                                               if (user ==
                                                                   null) {
                                                                 return;
@@ -3361,61 +3428,48 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
                                                                 return true;
                                                               }());
 
-                                                              try {
-                                                                await UsersRecord
-                                                                    .collection
-                                                                    .doc(user
-                                                                        .uid)
-                                                                    .set(
-                                                                        createUsersRecordData(
-                                                                          uid: user
-                                                                              .uid,
-                                                                          userRole:
-                                                                              _model.userType,
-                                                                          professionalCategory:
-                                                                              _model.professionalCategoryValue,
-                                                                          profileCompleted:
-                                                                              false,
-                                                                          profileSchemaVersion:
-                                                                              kCurrentUserProfileSchemaVersion,
-                                                                        ),
-                                                                        SetOptions(
-                                                                            merge:
-                                                                                true));
-                                                              } catch (_) {}
-
+                                                              // Ni l'un ni l'autre des deux appels ci-dessous n'est
+                                                              // dans un try/catch local : une exception ici doit
+                                                              // remonter au catch englobant de ce bouton (recuperation
+                                                              // puis message clair) -- voir le meme correctif sur le
+                                                              // parcours joueur, ligne ~1999.
                                                               final currentFirebaseUser =
                                                                   FirebaseAuth
                                                                       .instance
                                                                       .currentUser;
                                                               if (currentFirebaseUser !=
                                                                   null) {
-                                                                try {
-                                                                  await ensureUserDocumentInitialized(
-                                                                    currentFirebaseUser,
-                                                                    roleHint: _model
-                                                                        .userType,
-                                                                    authProvider:
-                                                                        'EMAIL',
-                                                                    source:
-                                                                        'email_signup_merchant',
-                                                                  );
-                                                                } catch (_) {}
+                                                                await ensureUserDocumentInitialized(
+                                                                  currentFirebaseUser,
+                                                                  roleHint: _model
+                                                                      .userType,
+                                                                  authProvider:
+                                                                      'EMAIL',
+                                                                  source:
+                                                                      'email_signup_merchant',
+                                                                );
                                                               } else {
                                                                 await refreshCurrentUserDocument();
                                                               }
+                                                              await UsersRecord
+                                                                  .collection
+                                                                  .doc(user
+                                                                      .uid)
+                                                                  .set(
+                                                                      createUsersRecordData(
+                                                                        professionalCategory:
+                                                                            _model.professionalCategoryValue,
+                                                                        profileCompleted:
+                                                                            false,
+                                                                        profileSchemaVersion:
+                                                                            kCurrentUserProfileSchemaVersion,
+                                                                      ),
+                                                                      SetOptions(
+                                                                          merge:
+                                                                              true));
 
-                                                              final referralApplied =
-                                                                  await _applyPendingReferralCodeIfNeeded();
-                                                              if (!referralApplied &&
-                                                                  (_lastReferralErrorMessage ??
-                                                                          '')
-                                                                      .isNotEmpty) {
-                                                                _showReferralErrorMessage(
-                                                                  _lastReferralErrorMessage!,
-                                                                );
-                                                              }
-
+                                                              // A merchant account never triggers the player
+                                                              // referral program (share_promo).
                                                               if (!mounted) {
                                                                 return;
                                                               }
@@ -3674,7 +3728,7 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
       case 'not-found':
         return 'Ce code de parrainage est introuvable.';
       case 'failed-precondition':
-        return 'Vous ne pouvez pas utiliser votre propre code de parrainage.';
+        return 'Ce code est réservé à l’inscription d’un nouveau joueur et ne peut pas être votre propre code.';
       case 'already-exists':
         return 'Ce parrainage a déjà été utilisé pour ce compte.';
       case 'invalid-argument':
@@ -3722,6 +3776,7 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
       });
       return true;
     } on FirebaseFunctionsException catch (error) {
+      _lastAppliedReferralGuardKey = null;
       _lastReferralErrorMessage = _errorMessageForReferralFailure(error);
       const terminalErrorCodes = <String>{
         'invalid-argument',
@@ -3734,6 +3789,7 @@ class _InscriptionPageWidgetState extends State<InscriptionPageWidget>
       }
       return false;
     } catch (error) {
+      _lastAppliedReferralGuardKey = null;
       _lastReferralErrorMessage =
           'Le code de parrainage n’a pas pu être appliqué pour le moment.';
       debugPrint('Referral acceptance unexpected error: $error');

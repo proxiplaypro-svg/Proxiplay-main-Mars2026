@@ -1,10 +1,16 @@
+import '/auth/account_deletion.dart';
 import '/auth/firebase_auth/auth_util.dart';
 import '/backend/backend.dart';
 import '/components/custom_nav_bar_joueur_widget.dart';
+import '/components/marketing_preference_card.dart';
+import '/components/play_balance_card.dart';
+import '/utils/marketing_consent_state.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
+import '/config/marketing_consent.dart';
 import '/index.dart';
 import 'package:flutter/material.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webviewx_plus/webviewx_plus.dart';
@@ -22,6 +28,7 @@ class ProfilJoueurPageWidget extends StatefulWidget {
 }
 
 class _ProfilJoueurPageWidgetState extends State<ProfilJoueurPageWidget> {
+  bool _isSavingMarketingConsent = false;
   late ProfilJoueurPageModel _model;
 
   final scaffoldKey = GlobalKey<ScaffoldState>();
@@ -39,6 +46,40 @@ class _ProfilJoueurPageWidgetState extends State<ProfilJoueurPageWidget> {
   void dispose() {
     _model.dispose();
     super.dispose();
+  }
+
+  /// Agreement and withdrawal go through the server only (setMarketingConsent);
+  /// the switch reflects the stored state once the server has written it.
+  Future<void> _saveMarketingConsent(bool value) async {
+    void inform(String message) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    }
+
+    final precheck = value
+        ? marketingConsentAgreementPrecheck(currentUserDocument?.birthday)
+        : null;
+    if (precheck != null) {
+      inform(precheck);
+      return;
+    }
+    setState(() => _isSavingMarketingConsent = true);
+    try {
+      await FirebaseFunctions.instanceFor(region: 'us-central1')
+          .httpsCallable('setMarketingConsent')
+          .call({
+        'enabled': value,
+        'textVersion': kMarketingPlayerTextVersion,
+        'source': 'player-profile',
+      });
+    } on FirebaseFunctionsException catch (error) {
+      inform(marketingConsentErrorMessage(error.code));
+    } catch (_) {
+      inform(marketingConsentErrorMessage(null));
+    } finally {
+      if (mounted) setState(() => _isSavingMarketingConsent = false);
+    }
   }
 
   Future<int> _countUnclaimedLots(List<MyLotsRecord> myLots) async {
@@ -100,11 +141,67 @@ class _ProfilJoueurPageWidgetState extends State<ProfilJoueurPageWidget> {
           },
         ) ??
         false;
-    if (!context.mounted) return;
-    if (confirmDialogResponse) {
-      await authManager.deleteUser(context);
-      if (!context.mounted) return;
-      context.pushNamed(LoginPageWidget.routeName);
+    if (!mounted) return;
+    if (!confirmDialogResponse) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final outcome = await authManager.deleteUser(context);
+    if (!mounted) return;
+    await _handleAccountDeletionOutcome(outcome, messenger);
+  }
+
+  // Le joueur n'est renvoye vers la connexion qu'apres une suppression
+  // confirmee par Firebase, ou s'il choisit lui-meme de se reconnecter.
+  Future<void> _handleAccountDeletionOutcome(
+    AccountDeletionOutcome outcome,
+    ScaffoldMessengerState messenger,
+  ) async {
+    void notify(String message) {
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(message)));
+    }
+
+    switch (outcome) {
+      case AccountDeletionOutcome.deleted:
+      case AccountDeletionOutcome.notSignedIn:
+        if (outcome == AccountDeletionOutcome.deleted) {
+          notify(kAccountDeletedMessage);
+        }
+        context.goNamed(LoginPageWidget.routeName);
+        return;
+      case AccountDeletionOutcome.cancelled:
+        notify(kAccountDeletionCancelledMessage);
+        return;
+      case AccountDeletionOutcome.reauthenticationFailed:
+        notify(kReauthWrongPasswordMessage);
+        return;
+      case AccountDeletionOutcome.failed:
+        notify(kAccountDeletionFailedMessage);
+        return;
+      case AccountDeletionOutcome.requiresRecentLogin:
+        final reconnect = await showDialog<bool>(
+              context: context,
+              builder: (dialogContext) => AlertDialog(
+                title: const Text(kRecentLoginRequiredTitle),
+                content: const Text(kRecentLoginRequiredMessage),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(dialogContext, false),
+                    child: const Text('Plus tard'),
+                  ),
+                  TextButton(
+                    onPressed: () => Navigator.pop(dialogContext, true),
+                    child: const Text('Me reconnecter'),
+                  ),
+                ],
+              ),
+            ) ??
+            false;
+        if (!reconnect || !mounted) return;
+        await authManager.signOut();
+        if (!mounted) return;
+        context.goNamed(LoginPageWidget.routeName);
+        return;
     }
   }
 
@@ -287,6 +384,36 @@ class _ProfilJoueurPageWidgetState extends State<ProfilJoueurPageWidget> {
                             const SizedBox(height: 28.0),
                             _buildSectionTitle(context, 'MON COMPTE'),
                             const SizedBox(height: 14.0),
+                            // Solde : parties du jour et reserve bonus (1.1.4).
+                            AuthUserStreamWidget(
+                              builder: (context) => Padding(
+                                padding: const EdgeInsets.only(bottom: 14.0),
+                                child: PlayBalanceCard(
+                                  dailyRemaining: getSafeRemainingPart(
+                                    currentUserDocument,
+                                    source: 'profil_joueur',
+                                  ),
+                                  bonusPart:
+                                      currentUserDocument?.bonusPart ?? 0,
+                                ),
+                              ),
+                            ),
+                            AuthUserStreamWidget(builder: (context) {
+                              final document = currentUserDocument;
+                              return Padding(
+                                padding: const EdgeInsets.only(bottom: 14.0),
+                                child: MarketingPreferenceCard(
+                                  state: marketingConsentStateOf(
+                                      document?.hasMarketingConsent() == true
+                                          ? document!.marketingConsent
+                                          : null),
+                                  saving: _isSavingMarketingConsent,
+                                  onChanged: _isSavingMarketingConsent
+                                      ? null
+                                      : _saveMarketingConsent,
+                                ),
+                              );
+                            }),
                             Padding(
                               padding: const EdgeInsets.only(bottom: 14.0),
                               child: StreamBuilder<List<MyLotsRecord>>(

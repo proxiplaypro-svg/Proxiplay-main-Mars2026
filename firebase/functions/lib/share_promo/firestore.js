@@ -108,7 +108,8 @@ exports.defaultShareState = {
     rewardAvailable: false,
     lastReferralAt: null,
     lastRewardAt: null,
-    remainingEligibleRewards: 0,
+    // Legacy numeric field: -1 means unlimited; it is not an eligibility gate.
+    remainingEligibleRewards: -1,
     currentBannerKind: null,
     currentBannerTitle: null,
     currentBannerMessage: null,
@@ -305,7 +306,7 @@ async function recomputeShareState(uid) {
         lastRewardAt: lastRewardSnap.empty
             ? null
             : (lastRewardSnap.docs[0].get('createdAt') ?? null),
-        remainingEligibleRewards: Math.max(0, config.maxRewardsPerUser - grantedCount),
+        remainingEligibleRewards: -1,
         currentBannerKind: availableCount > 0
             ? 'rewardAvailable'
             : pendingCount > 0
@@ -385,10 +386,11 @@ function getNextMidnightTimestamp(now = admin.firestore.Timestamp.now(), timeZon
 function isAllGamesUntilMidnightReward(type) {
     return normalizeString(type) === 'all_games_until_midnight';
 }
-async function applyRewardToUser(transaction, uid, rewardType, rewardValue) {
+async function applyRewardToUser(transaction, uid, rewardType, rewardValue, accessUntil, referralAccessUntil) {
     if (isAllGamesUntilMidnightReward(rewardType)) {
         transaction.set(exports.refs.user(uid), {
-            allGamesAccessUntil: getNextMidnightTimestamp(),
+            allGamesAccessUntil: accessUntil ?? getNextMidnightTimestamp(),
+            ...(referralAccessUntil ? { referralBonusExpiresAt: referralAccessUntil } : {}),
             updated_time: admin.firestore.FieldValue.serverTimestamp(),
         }, { merge: true });
         return;
@@ -396,8 +398,12 @@ async function applyRewardToUser(transaction, uid, rewardType, rewardValue) {
     if (!isRewardPlayable(rewardType) || rewardValue <= 0) {
         return;
     }
+    // Parties offertes (1.1.4) : reserve bonus_part, conservee et cumulable,
+    // jamais remise a zero a minuit (voir play_balance.js). L'acces « tous les
+    // jeux jusqu'a minuit » ci-dessus reste distinct.
     transaction.set(exports.refs.user(uid), {
-        remaining_part: admin.firestore.FieldValue.increment(rewardValue),
+        bonus_part: admin.firestore.FieldValue.increment(rewardValue),
+        bonus_part_updated_at: admin.firestore.FieldValue.serverTimestamp(),
         updated_time: admin.firestore.FieldValue.serverTimestamp(),
     }, { merge: true });
 }
@@ -413,7 +419,7 @@ function buildRewardEvent(uid, referralId, config, grantedBy) {
         grantedBy,
     };
 }
-async function queueUserPushNotification({ docId, title, body, userUid, createdBy, }) {
+async function queueUserPushNotification({ docId, title, body, userUid, createdBy, initialPageName = '', }) {
     const ref = exports.db.collection(exports.pushNotificationsCollection).doc(docId);
     const existing = await ref.get();
     if (existing.exists) {
@@ -425,7 +431,7 @@ async function queueUserPushNotification({ docId, title, body, userUid, createdB
         notification_image_url: '',
         notification_sound: '',
         parameter_data: '',
-        initial_page_name: '',
+        initial_page_name: initialPageName,
         target_audience: 'All',
         target_user_group: 'All',
         user_refs: exports.paths.user(userUid),

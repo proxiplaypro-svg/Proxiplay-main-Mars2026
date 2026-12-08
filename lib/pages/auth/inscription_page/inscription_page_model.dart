@@ -136,11 +136,10 @@ class InscriptionPageModel extends FlutterFlowModel<InscriptionPageWidget> {
 
   // State field(s) for CheckboxCommercant widget.
   bool? checkboxCommercantValue;
-  // State field(s) for referralCodeCommercant widget.
-  FocusNode? referralCodeCommercantFocusNode;
-  TextEditingController? referralCodeCommercantTextController;
-  String? Function(BuildContext, String?)?
-      referralCodeCommercantTextControllerValidator;
+  // State field(s) for merchantSignupCode widget (merchant referral program
+  // only: ambassador code, later partner codes).
+  FocusNode? merchantSignupCodeFocusNode;
+  TextEditingController? merchantSignupCodeTextController;
   // State field(s) for professionalCategory widget.
   String? professionalCategoryValue;
 
@@ -186,7 +185,7 @@ class InscriptionPageModel extends FlutterFlowModel<InscriptionPageWidget> {
 
     passwordConfirmCommercantFocusNode?.dispose();
     passwordConfirmCommercantTextController?.dispose();
-    referralCodeCommercantFocusNode?.dispose();
-    referralCodeCommercantTextController?.dispose();
+    merchantSignupCodeFocusNode?.dispose();
+    merchantSignupCodeTextController?.dispose();
   }
 }

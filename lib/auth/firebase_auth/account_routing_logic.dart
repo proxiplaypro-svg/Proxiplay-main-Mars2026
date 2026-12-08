@@ -38,6 +38,27 @@ String? extractDeepLinkGameId(Uri uri, {required String customScheme}) {
 /// mauvais home.
 enum SafePopFallbackHome { joueur, commercant, admin }
 
+/// Whether safePop() may simply pop. '/' always shows the login page, and a
+/// screen opened by a deep link sits directly on it (go_router treats a
+/// platform route as a `go`, which replaces the stack). Popping there would
+/// show the login form to a signed-in user, which looks like a logout: then
+/// safePop() goes to the user's home instead. A signed-out user still pops
+/// (e.g. from the signup back to the login page).
+///
+/// [stackLocations]: matched location of each entry of the current stack,
+/// bottom first (routerDelegate.currentConfiguration.matches).
+bool shouldSafePopPop({
+  required bool canPop,
+  required bool isLoggedIn,
+  required List<String> stackLocations,
+}) {
+  if (!canPop) return false;
+  if (!isLoggedIn) return true;
+  final revealsInitialRoute = stackLocations.length >= 2 &&
+      stackLocations[stackLocations.length - 2] == '/';
+  return !revealsInitialRoute;
+}
+
 SafePopFallbackHome resolveSafePopFallbackHome(Roles? role) {
   switch (role) {
     case Roles.commercant:
@@ -49,6 +70,15 @@ SafePopFallbackHome resolveSafePopFallbackHome(Roles? role) {
       return SafePopFallbackHome.joueur;
   }
 }
+
+/// Pre-selects InscriptionPage's "Professionnel" tab when a prospective
+/// merchant is routed there directly via `?role=commercant` (e.g. the
+/// "Créer un compte" entry point on the login screen), instead
+/// of always defaulting new visitors to the "Joueur" tab. Any other value,
+/// including an absent param, keeps the existing default (null -> joueur
+/// tab), so the player signup entry point is unaffected.
+Roles? resolveInitialSignupRole(String? roleQueryParam) =>
+    roleQueryParam == 'commercant' ? Roles.commercant : null;
 
 AuthenticatedHomeTarget resolveTargetFromResolvedRole({
   required bool documentExists,
@@ -144,6 +174,9 @@ String? resolveProtectedRouteGuardRedirectPath({
     '/inscriptionPage',
     '/resetPassword',
     '/legalPage',
+    // Player referral link (play.proxiplay.fr/i?ref=CODE): opened signed
+    // out, it must reach its page, which then opens the signup.
+    '/i',
   };
 
   if (!loggedIn && !publicPaths.contains(currentPath) && !isDeepLinkRoute) {

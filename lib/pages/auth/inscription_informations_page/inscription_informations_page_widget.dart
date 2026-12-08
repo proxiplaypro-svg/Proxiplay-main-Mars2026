@@ -1,4 +1,5 @@
 import '/auth/firebase_auth/auth_util.dart';
+import '/components/signup_progress_indicator.dart';
 import '/auth/user_profile/user_profile_completion.dart';
 import '/backend/backend.dart';
 import '/backend/schema/enums/enums.dart';
@@ -9,8 +10,12 @@ import '/flutter_flow/flutter_flow_widgets.dart';
 import '/index.dart';
 import '/services/city_autocomplete_service.dart';
 import '/utils/city_compat.dart';
+import '/config/marketing_consent.dart';
+import '/utils/marketing_consent_state.dart';
+import '/utils/birthday_lock.dart';
 import 'dart:async';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -66,9 +71,13 @@ class _InscriptionInformationsPageWidgetState
     _model.villeFocusNode ??= FocusNode();
     _model.villeFocusNode?.addListener(() {
       if (!(_model.villeFocusNode?.hasFocus ?? false) && mounted) {
+        // Leaving the field closes the panel for good: a pending or running
+        // search must not leave it open on its loading state.
+        _citySearchDebounce?.cancel();
         safeSetState(() {
           _citySuggestions = const [];
           _citySearchError = null;
+          _isCityLoading = false;
         });
       }
     });
@@ -191,10 +200,12 @@ class _InscriptionInformationsPageWidgetState
     super.dispose();
   }
 
+  bool get _isCityFieldFocused => _model.villeFocusNode?.hasFocus ?? false;
+
   Future<void> _searchCities(String rawQuery) async {
     final query = rawQuery.trim();
 
-    if (query.length < 3) {
+    if (query.length < 3 || !_isCityFieldFocused) {
       if (!mounted) {
         return;
       }
@@ -213,9 +224,14 @@ class _InscriptionInformationsPageWidgetState
 
     try {
       final suggestions = await _cityAutocompleteService.searchCommunes(query);
-      if (!mounted ||
-          !(_model.villeFocusNode?.hasFocus ?? false) ||
-          _model.villeTextController.text.trim() != query) {
+      if (!mounted) {
+        return;
+      }
+      if (!_isCityFieldFocused) {
+        safeSetState(() => _isCityLoading = false);
+        return;
+      }
+      if (_model.villeTextController.text.trim() != query) {
         return;
       }
 
@@ -224,9 +240,14 @@ class _InscriptionInformationsPageWidgetState
         _isCityLoading = false;
       });
     } catch (_) {
-      if (!mounted ||
-          !(_model.villeFocusNode?.hasFocus ?? false) ||
-          _model.villeTextController.text.trim() != query) {
+      if (!mounted) {
+        return;
+      }
+      if (!_isCityFieldFocused) {
+        safeSetState(() => _isCityLoading = false);
+        return;
+      }
+      if (_model.villeTextController.text.trim() != query) {
         return;
       }
 
@@ -375,10 +396,18 @@ class _InscriptionInformationsPageWidgetState
 
   bool get _shouldHandleLegacyReconnectFallback => false;
 
+  /// Server-written preference of the signed-in account, if any.
+  Map<String, dynamic>? _storedMarketingConsent() =>
+      currentUserDocument?.hasMarketingConsent() == true
+          ? currentUserDocument!.marketingConsent
+          : null;
+
   @override
   Widget build(BuildContext context) {
     _seedFormFromCurrentUserDocument();
     final isMerchant = currentUserDocument?.userRole == Roles.commercant;
+    // Une date deja enregistree reste visible mais n'est plus modifiable.
+    final birthdayLocked = isBirthdayLocked(currentUserDocument?.birthday);
 
     return GestureDetector(
       onTap: () {
@@ -447,11 +476,12 @@ class _InscriptionInformationsPageWidgetState
                     width: double.infinity,
                     decoration: const BoxDecoration(),
                     child: Container(
-                      width: 100.0,
-                      height: 200.0,
+                      key: const ValueKey('profile-completion-header'),
+                      constraints: const BoxConstraints(minHeight: 200.0),
+                      alignment: Alignment.bottomCenter,
                       decoration: const BoxDecoration(),
                       child: Column(
-                        mainAxisSize: MainAxisSize.max,
+                        mainAxisSize: MainAxisSize.min,
                         mainAxisAlignment: MainAxisAlignment.end,
                         children: [
                           Padding(
@@ -744,7 +774,9 @@ class _InscriptionInformationsPageWidgetState
                                     focusColor: Colors.transparent,
                                     hoverColor: Colors.transparent,
                                     highlightColor: Colors.transparent,
-                                    onTap: () async {
+                                    onTap: birthdayLocked
+                                        ? null
+                                        : () async {
                                       final datePickedDate =
                                           await showDatePicker(
                                         context: context,
@@ -822,8 +854,11 @@ class _InscriptionInformationsPageWidgetState
                                           MainAxisAlignment.spaceBetween,
                                       children: [
                                         if (_model.datePicked == null)
-                                          Text(
+                                          // Shrinks on narrow screens or large fonts (was a 7 px overflow at 320 px).
+                                          Flexible(
+                                            child: Text(
                                             'Date de naissance',
+                                              overflow: TextOverflow.ellipsis,
                                             style: FlutterFlowTheme.of(context)
                                                 .bodyMedium
                                                 .override(
@@ -854,6 +889,7 @@ class _InscriptionInformationsPageWidgetState
                                                           .bodyMedium
                                                           .fontStyle,
                                                 ),
+                                          ),
                                           ),
                                         Padding(
                                           padding: const EdgeInsetsDirectional
@@ -895,10 +931,35 @@ class _InscriptionInformationsPageWidgetState
                                                 ),
                                           ),
                                         ),
+                                        if (birthdayLocked)
+                                          Icon(
+                                            Icons.lock_outline,
+                                            size: 18.0,
+                                            color: FlutterFlowTheme.of(context)
+                                                .fieldText,
+                                            semanticLabel:
+                                                'Date de naissance verrouillée',
+                                          ),
                                       ],
                                     ),
                                   ),
                                 ),
+                              ),
+                            ),
+                          if (!isMerchant && birthdayLocked)
+                            Padding(
+                              padding: const EdgeInsetsDirectional.fromSTEB(
+                                  4.0, 0.0, 4.0, 16.0),
+                              child: Text(
+                                kBirthdayLockedHelpText,
+                                style: FlutterFlowTheme.of(context)
+                                    .bodySmall
+                                    .override(
+                                      font: GoogleFonts.inter(),
+                                      color: FlutterFlowTheme.of(context)
+                                          .secondaryText,
+                                      letterSpacing: 0.0,
+                                    ),
                               ),
                             ),
                           if (_shouldShowLegacyPseudoField)
@@ -1115,6 +1176,7 @@ class _InscriptionInformationsPageWidgetState
                               padding: const EdgeInsetsDirectional.fromSTEB(
                                   0.0, 0.0, 0.0, 16.0),
                               child: Container(
+                                key: const ValueKey('city-suggestions-panel'),
                                 width: double.infinity,
                                 decoration: BoxDecoration(
                                   color: FlutterFlowTheme.of(context)
@@ -1129,13 +1191,18 @@ class _InscriptionInformationsPageWidgetState
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     if (_isCityLoading)
-                                      const Padding(
-                                        padding: EdgeInsets.all(16.0),
+                                      Padding(
+                                        padding: const EdgeInsets.all(16.0),
                                         child: SizedBox(
                                           width: 20.0,
                                           height: 20.0,
+                                          // Explicit colour: the app theme
+                                          // makes progress indicators
+                                          // transparent by default.
                                           child: CircularProgressIndicator(
                                             strokeWidth: 2.0,
+                                            color: FlutterFlowTheme.of(context)
+                                                .primary,
                                           ),
                                         ),
                                       ),
@@ -1272,12 +1339,38 @@ class _InscriptionInformationsPageWidgetState
                               ),
                             ),
                           ),
+                          // Unchecked by default (no answer). Hidden once a
+                          // birthday under 15 is entered (the server would
+                          // refuse the agreement) and for an account whose
+                          // preference is already recorded (managed from
+                          // the profile, never reset here).
+                          if (shouldOfferSignupMarketingConsent(
+                              isMerchant: isMerchant,
+                              birthday: _model.datePicked,
+                              storedConsent: _storedMarketingConsent()))
+                            Padding(
+                              padding: const EdgeInsetsDirectional.fromSTEB(
+                                  20.0, 0.0, 20.0, 12.0),
+                              child: CheckboxListTile(
+                                value: _model.marketingConsent,
+                                onChanged: (value) => safeSetState(() =>
+                                    _model.marketingConsent = value ?? false),
+                                controlAffinity:
+                                    ListTileControlAffinity.leading,
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text(kMarketingPlayerConsentText),
+                              ),
+                            ),
                           Align(
                             alignment: const AlignmentDirectional(0.0, 0.0),
                             child: Padding(
                               padding: const EdgeInsetsDirectional.fromSTEB(
                                   0.0, 0.0, 0.0, 20.0),
-                              child: FFButtonWidget(
+                              child: _isSubmitting || _hasNavigatedAway
+                                  ? const SignupProgressIndicator(
+                                      message:
+                                          'Enregistrement de vos informations…')
+                                  : FFButtonWidget(
                                 onPressed: () async {
                                   if (_isSubmitting || _hasNavigatedAway) {
                                     return;
@@ -1319,6 +1412,51 @@ class _InscriptionInformationsPageWidgetState
                                   final normalizedCityInseeCode =
                                       normalizeInseeCode(_model.cityInseeCode);
 
+                                  // Premiere saisie : la date ne sera plus
+                                  // modifiable ensuite, le joueur la confirme.
+                                  final storedBirthday =
+                                      currentUserDocument?.birthday;
+                                  if (shouldConfirmBirthdayBeforeSave(
+                                      isMerchant: isMerchant,
+                                      storedBirthday: storedBirthday,
+                                      pickedBirthday: _model.datePicked)) {
+                                    final confirmed = await showDialog<bool>(
+                                          context: context,
+                                          builder: (dialogContext) =>
+                                              AlertDialog(
+                                            title: const Text(
+                                                kBirthdayConfirmTitle),
+                                            content: Text(
+                                              birthdayConfirmMessage(
+                                                dateTimeFormat(
+                                                  'd/M/y',
+                                                  _model.datePicked,
+                                                  locale: FFLocalizations.of(
+                                                          context)
+                                                      .languageCode,
+                                                ),
+                                              ),
+                                            ),
+                                            actions: [
+                                              TextButton(
+                                                onPressed: () => Navigator.pop(
+                                                    dialogContext, false),
+                                                child: const Text('Modifier'),
+                                              ),
+                                              TextButton(
+                                                onPressed: () => Navigator.pop(
+                                                    dialogContext, true),
+                                                child: const Text('Confirmer'),
+                                              ),
+                                            ],
+                                          ),
+                                        ) ??
+                                        false;
+                                    if (!confirmed || !mounted) {
+                                      return;
+                                    }
+                                  }
+
                                   safeSetState(() {
                                     _isSubmitting = true;
                                   });
@@ -1329,6 +1467,20 @@ class _InscriptionInformationsPageWidgetState
                                         _model.nomTextController.text.trim();
                                     await currentUserReference!.set(
                                         createUsersRecordData(
+                                          // Defense en profondeur : si le
+                                          // document n'existait deja pas pour
+                                          // une raison quelconque, ce set()
+                                          // devient une creation Firestore
+                                          // (isAllowedSelfUserCreate), qui
+                                          // exige explicitement uid -- sans
+                                          // lui la creation echoue et
+                                          // l'inscription ne peut jamais se
+                                          // terminer (voir le correctif
+                                          // amont qui garantit normalement
+                                          // deja l'existence du document).
+                                          uid: currentUserUid.isNotEmpty
+                                              ? currentUserUid
+                                              : null,
                                           phoneNumber: _model
                                               .telephoneTextController.text
                                               .trim(),
@@ -1345,9 +1497,14 @@ class _InscriptionInformationsPageWidgetState
                                               normalizedCityInseeCode.isNotEmpty
                                                   ? normalizedCityInseeCode
                                                   : null,
-                                          birthday: isMerchant
-                                              ? null
-                                              : _model.datePicked,
+                                          // Une date deja enregistree n'est
+                                          // pas renvoyee (champ omis par
+                                          // withoutNulls, donc intact).
+                                          birthday: birthdayToSubmit(
+                                            isMerchant: isMerchant,
+                                            storedBirthday: storedBirthday,
+                                            pickedBirthday: _model.datePicked,
+                                          ),
                                           profileCompleted: true,
                                           profileCompletedAt: currentUserDocument
                                                       ?.hasProfileCompletedAt() ==
@@ -1359,6 +1516,44 @@ class _InscriptionInformationsPageWidgetState
                                               kCurrentUserProfileSchemaVersion,
                                         ),
                                         SetOptions(merge: true));
+                                    // A box left unchecked means no response,
+                                    // not an explicit withdrawal. Both states
+                                    // remain excluded from commercial email.
+                                    // Optional and never blocking: the
+                                    // profile above is already saved, so a
+                                    // failed or unavailable consent call
+                                    // must not turn into a signup error.
+                                    if (shouldSendSignupMarketingConsent(
+                                        isMerchant: isMerchant,
+                                        checked: _model.marketingConsent,
+                                        birthday: _model.datePicked,
+                                        storedConsent:
+                                            _storedMarketingConsent())) {
+                                      try {
+                                        await FirebaseFunctions.instanceFor(
+                                                region: 'us-central1')
+                                            .httpsCallable(
+                                                'setMarketingConsent')
+                                            .call({
+                                          'enabled': true,
+                                          'textVersion':
+                                              kMarketingPlayerTextVersion,
+                                          'source': 'signup',
+                                        });
+                                      } catch (_) {
+                                        // Profile completion remains valid;
+                                        // only an acknowledged server consent
+                                        // can enable future marketing.
+                                        if (context.mounted) {
+                                          ScaffoldMessenger.of(context)
+                                              .showSnackBar(const SnackBar(
+                                            content: Text(
+                                              'Votre inscription est enregistrée, mais votre préférence email n’a pas pu être sauvegardée.',
+                                            ),
+                                          ));
+                                        }
+                                      }
+                                    }
                                     if (_isOptionalProfileCompletionFlow) {
                                       FFAppState().update(() {
                                         if (currentUserUid.isNotEmpty) {

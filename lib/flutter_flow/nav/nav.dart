@@ -248,6 +248,12 @@ class AppStateNotifier extends ChangeNotifier {
 GoRouter createRouter(AppStateNotifier appStateNotifier) => GoRouter(
       initialLocation: '/',
       debugLogDiagnostics: false,
+      // proxiplay://game/<id> arrives without its "game" host: sent to the
+      // game route so the game opens and its shop QR token is kept.
+      redirect: (context, state) => customSchemeGameLocation(
+        state.uri,
+        matched: (state.fullPath ?? '').isNotEmpty,
+      ),
       refreshListenable: appStateNotifier,
       navigatorKey: appNavigatorKey,
       observers: [
@@ -310,7 +316,18 @@ GoRouter createRouter(AppStateNotifier appStateNotifier) => GoRouter(
             FFRoute(
               name: InscriptionPageWidget.routeName,
               path: InscriptionPageWidget.routePath,
-              builder: (context, params) => const InscriptionPageWidget(),
+              builder: (context, params) => InscriptionPageWidget(
+                initialRole: resolveInitialSignupRole(
+                  params.getParam('role', ParamType.String),
+                ),
+              ),
+            ),
+            FFRoute(
+              name: ReferralLinkPageWidget.routeName,
+              path: ReferralLinkPageWidget.routePath,
+              builder: (context, params) => ReferralLinkPageWidget(
+                referralCode: params.getParam('ref', ParamType.String),
+              ),
             ),
             FFRoute(
               name: InscriptionInformationsPageWidget.routeName,
@@ -665,6 +682,13 @@ GoRouter createRouter(AppStateNotifier appStateNotifier) => GoRouter(
               builder: (context, params) => const ParrainageJoueurPageWidget(),
             ),
             FFRoute(
+              name: ParrainageCommercantPageWidget.routeName,
+              path: ParrainageCommercantPageWidget.routePath,
+              requireAuth: true,
+              builder: (context, params) =>
+                  const ParrainageCommercantPageWidget(),
+            ),
+            FFRoute(
               name: ReferralGameDetailJoueurPageWidget.routeName,
               path: ReferralGameDetailJoueurPageWidget.routePath,
               requireAuth: true,
@@ -862,25 +886,35 @@ extension NavigationExtensions on BuildContext {
             );
 
   void safePop() {
-    // If there is only one route on the stack, navigate to the initial
-    // page instead of popping.
-    if (canPop()) {
+    final isLoggedIn =
+        AppStateNotifier.instance.loggedIn && currentUserUid.isNotEmpty;
+    // Pop, unless the stack is empty or popping would reveal '/' (the login
+    // page) to a signed-in user, e.g. on a screen opened by a deep link:
+    // then go to the user's home. See shouldSafePopPop.
+    if (shouldSafePopPop(
+      canPop: canPop(),
+      isLoggedIn: isLoggedIn,
+      stackLocations: GoRouter.of(this)
+          .routerDelegate
+          .currentConfiguration
+          .matches
+          .map((match) => match.matchedLocation)
+          .toList(),
+    )) {
       pop();
-    } else {
-      final isLoggedIn =
-          AppStateNotifier.instance.loggedIn && currentUserUid.isNotEmpty;
-      if (!isLoggedIn) {
-        go(LoginPageWidget.routePath);
-        return;
-      }
-      switch (resolveSafePopFallbackHome(currentUserDocument?.userRole)) {
-        case SafePopFallbackHome.commercant:
-          go(HomeCommercantPageWidget.routePath);
-        case SafePopFallbackHome.admin:
-          go(HomeAdminPageWidget.routePath);
-        case SafePopFallbackHome.joueur:
-          go(HomeJoueurPageWidget.routePath);
-      }
+      return;
+    }
+    if (!isLoggedIn) {
+      go(LoginPageWidget.routePath);
+      return;
+    }
+    switch (resolveSafePopFallbackHome(currentUserDocument?.userRole)) {
+      case SafePopFallbackHome.commercant:
+        go(HomeCommercantPageWidget.routePath);
+      case SafePopFallbackHome.admin:
+        go(HomeAdminPageWidget.routePath);
+      case SafePopFallbackHome.joueur:
+        go(HomeJoueurPageWidget.routePath);
     }
   }
 }

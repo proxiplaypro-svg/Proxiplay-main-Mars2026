@@ -4,6 +4,13 @@ const functions = require("firebase-functions");
 const admin = require("firebase-admin");
 const {reserveClaimCode} = require('./claim_code_registry');
 const {
+  isParticipationBonusPosition,
+  kParticipationBonusMessage,
+  kParticipationBonusPlays,
+  normalizeBonusPart,
+  planPlayConsumption,
+} = require('./play_balance');
+const {
   pickDueInstantWinner,
   toMillis,
 } = require("./lib/instant_winners_core");
@@ -111,6 +118,17 @@ function resolveCachedLastResult(detailData) {
         ? cached.prize_id
         : null,
   };
+}
+
+// Last classic play: last_classic_play once written (null: none yet), else
+// last_play, which only classic plays moved before the shop play existed.
+function classicLastPlay(detailData) {
+  if (!detailData) {
+    return null;
+  }
+  return Object.prototype.hasOwnProperty.call(detailData, "last_classic_play")
+    ? detailData.last_classic_play
+    : detailData.last_play;
 }
 
 function sanitizeDisplayText(value) {
@@ -392,6 +410,9 @@ exports.participateInGameTransaction = functions.https.onCall(
         const participantsRef = gameRef.collection("participants");
         userRef = db.collection("users").doc(uid);
         const participantTodayRef = participantsRef.doc(participantDocId);
+        // The free shop QR play of a public game is a second daily ticket,
+        // on top of the classic play (one ticket in the final draw each).
+        const shopTicketRef = participantsRef.doc(`${participantDocId}_qr`);
         const uniquePlayerRef = gameRef
           .collection("unique_players")
           .doc(uid);
@@ -417,6 +438,7 @@ exports.participateInGameTransaction = functions.https.onCall(
           participantTodayDoc,
           participantDetailDoc,
           uniquePlayerDoc,
+          shopTicketDoc,
         ] =
           await Promise.all([
             transaction.get(gameRef),
@@ -424,6 +446,7 @@ exports.participateInGameTransaction = functions.https.onCall(
             transaction.get(participantTodayRef),
             transaction.get(participantDetailRef),
             transaction.get(uniquePlayerRef),
+            transaction.get(shopTicketRef),
           ]);
 
         // Must happen before any transaction.set()/update() below --
@@ -473,16 +496,95 @@ exports.participateInGameTransaction = functions.https.onCall(
         }
 
         const gameData = gameDoc.data();
-        if (gameData.access_mode === "qr_only") {
-          await require('./game_qr_access').validateQr(
+        // A game still in draft (visible_public:false, set by the client at
+        // creation and only flipped to true by the server once the instant
+        // winners calendar is confirmed complete -- see
+        // generateInstantWinnersForGame) must never be playable directly by
+        // game ID, even if a client already knows it (QR/deep link race, or
+        // the Home carousel briefly listing it -- see
+        // isSafeMerchantGameCreate() in firestore.rules for the write-side
+        // half of this fix). `!== false` (not `!== true`) matches the
+        // existing convention used throughout the admin console
+        // (lib/firebase/*Queries.ts: `visible_public !== false`), so a
+        // legacy game that never had this field set is still playable.
+        // A game left with stale draft flags but proven launched by the
+        // server-side counters keeps running (see game_publication.js);
+        // cancelled, deactivated or admin-hidden games never are.
+        const publication = require('./game_publication').gamePublicationState(gameData);
+        if (!publication.playable) {
+          throw new functions.https.HttpsError(
+            "failed-precondition",
+            publication.state === "draft"
+              ? "Ce jeu n'est pas encore disponible."
+              : "Ce compte ou ce jeu ne permet plus de participer."
+          );
+        }
+        // A retried attempt (its answer lost to a network cut) gets its own
+        // result back: never a second play, never a debit.
+        const detailForReplay = participantDetailDoc.exists
+          ? participantDetailDoc.data() || {}
+          : {};
+        const replayedTicket = [participantTodayDoc, shopTicketDoc].find(
+          (doc) => doc.exists && doc.data()?.attempt_id === attemptId
+        );
+        if (replayedTicket) {
+          const replayedShopPlay = replayedTicket.id === shopTicketRef.id;
+          transactionDecision = "attempt_replayed";
+          responseData = {
+            ...(resolveCachedLastResult({
+              last_result: replayedShopPlay
+                ? detailForReplay.last_shop_result
+                : detailForReplay.last_result,
+            }) || {
+              message: "Vous avez déjà participé aujourd'hui.",
+              messageBonus: "",
+              isWin: false,
+              prize_id: null,
+            }),
+            alreadyParticipatedToday: true,
+            shopPlay: replayedShopPlay,
+          };
+          return;
+        }
+
+        // A scan in the shop is proven by the game's printed QR token, never
+        // by the from_qr flag. QR-only games require it; a public game may be
+        // played without it.
+        const qrAccess = require('./game_qr_access');
+        const qrOnly = gameData.access_mode === "qr_only";
+        // Sent by the app from 1.1.2: "qr" for the free shop play, "classic"
+        // for the daily play (any token is then ignored).
+        const requestedMode = ["qr", "classic"].includes(data.participation_mode)
+          ? data.participation_mode
+          : null;
+        let scannedInShop = false;
+        if (qrOnly) {
+          await qrAccess.validateQr(
+            transaction, gameRef, gameData, data.qr_token, now);
+          scannedInShop = true;
+        } else if (requestedMode !== "classic" && data.qr_token != null) {
+          scannedInShop = await qrAccess.isValidQr(
             transaction, gameRef, gameData, data.qr_token, now);
         }
+        // An explicit shop play with an absent, expired or revoked token is
+        // refused, never turned into a paid play. Apps before 1.1.2 send no
+        // mode: their invalid token stays a normal play, as before.
+        if (!qrOnly && requestedMode === "qr" && !scannedInShop) {
+          throw new functions.https.HttpsError(
+            "failed-precondition",
+            "QR invalide ou expiré. Scannez le QR en boutique.",
+            {reason: "invalid_shop_qr"}
+          );
+        }
+        // The extra free play of a public game. A QR-only game has no classic
+        // play: its scan stays its single daily play.
+        const shopPlay = scannedInShop && !qrOnly;
         const userData = userDoc.data();
         // Apply final-draw eligibility to the participation/instant path too.
         // Otherwise an excluded account can win instantly and its activity
         // update can overwrite the suspended cached status.
-        if (excluded(userData) || ['draft', 'cancelled', 'canceled', 'disabled', 'ended']
-          .includes(String(gameData.status || '').toLowerCase())) {
+        // Draft and closed statuses are decided by gamePublicationState above.
+        if (excluded(userData) || String(gameData.status || '').toLowerCase() === 'ended') {
           throw new functions.https.HttpsError('failed-precondition',
             'Ce compte ou ce jeu ne permet plus de participer.');
         }
@@ -563,8 +665,11 @@ exports.participateInGameTransaction = functions.https.onCall(
         prizeOwnership = gamePrizeOwnership(db, ownership, enseigneRef, fulfillment);
         // Explicit per-game activation: old prizes are never eligible for the
         // partner mail recovery path after a Functions deployment.
+        // prizeFulfillment returns the delivery type itself (a string), not
+        // an object. Keep the explicit per-game activation gate so historic
+        // partner prizes are never queued merely after a Functions deploy.
         prizeOwnership.partner_delivery_eligible =
-          fulfillment.type === 'partner' && gameData.partner_delivery_enabled === true;
+          fulfillment === 'partner' && gameData.partner_delivery_enabled === true;
         ownerRef = prizeOwnership.owner_id;
         enseigneName = getTrimmedString(enseigneData.name);
 
@@ -578,8 +683,15 @@ exports.participateInGameTransaction = functions.https.onCall(
         );
         const remainingPart =
           normalizedRemainingPart === null ? 3 : normalizedRemainingPart;
+        // Reserve de parties bonus (play_balance.js) : jamais remise a zero.
+        const bonusPart = normalizeBonusPart(userData.bonus_part);
         const alreadyParticipatedToday = participantTodayDoc.exists;
         const unlimitedAccessActive = hasUnlimitedAccess(userData, now);
+        // Playing from the shop QR never consumes a daily participation, for
+        // QR-only and public games alike. Only a token verified above counts
+        // as a scan; the former per-game qr_consumes_participation setting is
+        // no longer read.
+        const qrConsumesParticipation = !scannedInShop;
         let uniquePlayerNew = false;
         const participantDetailData = participantDetailDoc.exists
           ? participantDetailDoc.data()
@@ -593,6 +705,7 @@ exports.participateInGameTransaction = functions.https.onCall(
           dayKey,
           remainingPart,
           unlimitedAccessActive,
+          qrConsumesParticipation,
           alreadyParticipatedToday,
           participantTodayExists: participantTodayDoc.exists,
           participantDetailExists: participantDetailDoc.exists,
@@ -718,7 +831,28 @@ exports.participateInGameTransaction = functions.https.onCall(
           uniquePlayerNew = true;
         }
 
-        if (alreadyParticipatedToday) {
+        // A second scan the same day: the shop play is used, and a scan is
+        // never turned into a paid classic play (that one stays available
+        // from the game page).
+        if (shopPlay && shopTicketDoc.exists) {
+          transactionDecision = "shop_play_already_used";
+          responseData = {
+            ...(resolveCachedLastResult({
+              last_result: detailForReplay.last_shop_result,
+            }) || {
+              message: "Vous avez déjà utilisé votre partie offerte en boutique aujourd'hui.",
+              messageBonus: "",
+              isWin: false,
+              prize_id: null,
+            }),
+            alreadyParticipatedToday: true,
+            shopPlay: true,
+            shopPlayAlreadyUsed: true,
+          };
+          return;
+        }
+
+        if (!shopPlay && alreadyParticipatedToday) {
           transactionDecision = "already_played_participant_today";
           finalLastPlayIso = traceSerializable(participantDetailLastPlay);
           finalRemainingPartValue = remainingPart;
@@ -748,10 +882,11 @@ exports.participateInGameTransaction = functions.https.onCall(
           return;
         }
 
-        // Bonus/jour
-        if (participantDetailDoc.exists) {
+        // Bonus/jour. last_play also moves on a shop play: the classic gate
+        // reads last_classic_play once the record has it.
+        if (!shopPlay && participantDetailDoc.exists) {
           const detailData = participantDetailDoc.data();
-          const lastPlay = detailData.last_play?.toDate?.();
+          const lastPlay = classicLastPlay(detailData)?.toDate?.();
           const hasPlayedToday =
             !!lastPlay && getParisDayKey(lastPlay) === dayKey;
           const bonus = detailData.game_bonus || 0;
@@ -821,6 +956,16 @@ exports.participateInGameTransaction = functions.https.onCall(
           reservedInstantClaimCode = await reserveClaimCode(transaction, db);
         }
 
+        // last_play is any play (what apps before 1.1.2 read); the classic
+        // and shop plays are also recorded apart.
+        const playDates = shopPlay
+          ? {
+              last_shop_play: now,
+              last_classic_play: participantDetailDoc.exists
+                ? classicLastPlay(participantDetailDoc.data()) || null
+                : null,
+            }
+          : {last_classic_play: now};
         if (participantDetailDoc.exists) {
           const detailData = participantDetailDoc.data();
           const bonus = detailData.game_bonus || 0;
@@ -828,6 +973,7 @@ exports.participateInGameTransaction = functions.https.onCall(
             last_play: now,
             game_bonus: bonus,
             user_id: userRef,
+            ...playDates,
           });
           transaction.set(
             participantDetailRef,
@@ -835,6 +981,7 @@ exports.participateInGameTransaction = functions.https.onCall(
               last_play: now,
               game_bonus: bonus,
               user_id: userRef,
+              ...playDates,
             },
             { merge: true }
           );
@@ -843,11 +990,13 @@ exports.participateInGameTransaction = functions.https.onCall(
             last_play: now,
             game_bonus: 0,
             user_id: userRef,
+            ...playDates,
           });
           transaction.set(participantDetailRef, {
             last_play: now,
             game_bonus: 0,
             user_id: userRef,
+            ...playDates,
           });
         }
 
@@ -856,7 +1005,14 @@ exports.participateInGameTransaction = functions.https.onCall(
         // (remaining_part deja decremente sur cette meme partie) ne doit
         // jamais tomber sur ce message a la place de son vrai resultat en
         // cache. Ne s'applique qu'a une VRAIE nouvelle participation.
-        if (remainingPart <= 0 && !unlimitedAccessActive) {
+        // Parties du jour d'abord, puis reserve bonus (play_balance.js).
+        const playConsumption = planPlayConsumption({
+          dailyRemaining: remainingPart,
+          bonusRemaining: bonusPart,
+          consumesPlay: qrConsumesParticipation,
+          unlimited: unlimitedAccessActive,
+        });
+        if (!playConsumption.allowed) {
           transactionDecision = "no_remaining_part";
           finalLastPlayIso = traceSerializable(participantDetailLastPlay);
           finalRemainingPartValue = remainingPart;
@@ -902,14 +1058,17 @@ exports.participateInGameTransaction = functions.https.onCall(
           });
         }
 
-        recordWrite("set", participantTodayRef, {
+        // One ticket per play; source tells QR plays apart in statistics,
+        // attempt_id lets a retried attempt replay instead of playing again.
+        const ticketRef = shopPlay ? shopTicketRef : participantTodayRef;
+        const ticket = {
           user_id: userRef,
           participation_date: now,
-        });
-        transaction.set(participantTodayRef, {
-          user_id: userRef,
-          participation_date: now,
-        });
+          source: scannedInShop ? "qr" : "classic",
+          attempt_id: attemptId,
+        };
+        recordWrite("set", ticketRef, ticket);
+        transaction.set(ticketRef, ticket);
 
         if (shouldUpdateAnimationEntry && animationEntryRef) {
           recordWrite("set", animationEntryRef, {
@@ -932,23 +1091,24 @@ exports.participateInGameTransaction = functions.https.onCall(
           );
         }
 
-        recordWrite("update", gameRef, {
+        const participationCounters = {
           participations: admin.firestore.FieldValue.increment(1),
-        });
-        transaction.update(gameRef, {
-          participations: admin.firestore.FieldValue.increment(1),
-        });
+          ...(scannedInShop
+            ? {qr_participations: admin.firestore.FieldValue.increment(1)}
+            : {}),
+        };
+        recordWrite("update", gameRef, participationCounters);
+        transaction.update(gameRef, participationCounters);
 
         let messageBonus = "";
-        let remainingPartDelta = 0;
-        if (!unlimitedAccessActive) {
-          remainingPartDelta -= 1;
-        }
+        const remainingPartDelta = playConsumption.dailyDelta;
+        let bonusPartDelta = playConsumption.bonusDelta;
 
-        // Bonus toutes les 10 participations
-        if (newPosition % 10 === 0) {
-          remainingPartDelta += 3;
-          messageBonus = "Vous avez gagné 3 parties supplémentaires !";
+        // Toutes les 10 participations au jeu : 3 parties bonus, versees dans
+        // la reserve (conservees, jamais effacees par le reset de minuit).
+        if (isParticipationBonusPosition(newPosition)) {
+          bonusPartDelta += kParticipationBonusPlays;
+          messageBonus = kParticipationBonusMessage;
         }
 
         // Mettre à jour l'activité réelle du joueur et les statistiques
@@ -962,6 +1122,9 @@ exports.participateInGameTransaction = functions.https.onCall(
           if (!userData.part_last_update) {
             userUpdateData.part_last_update = admin.firestore.FieldValue.serverTimestamp();
           }
+        }
+        if (bonusPartDelta !== 0) {
+          userUpdateData.bonus_part = bonusPart + bonusPartDelta;
         }
 
         // Calculer le nouveau statut du joueur basé sur son activité
@@ -1111,6 +1274,12 @@ exports.participateInGameTransaction = functions.https.onCall(
           isWin: transactionLotGagne,
           prize_id: prizeRef ? prizeRef.path : null,
           alreadyParticipatedToday: false,
+          shopPlay,
+          // Credit utilise (daily, bonus, free, unlimited) et soldes apres
+          // la partie ; champs ajoutes, ignores par les anciennes versions.
+          playSource: playConsumption.source,
+          remainingPart: remainingPart + remainingPartDelta,
+          bonusPart: bonusPart + bonusPartDelta,
           // Optionnel: garde l'info côté app si besoin un jour
           // hasMainPrize,
         };
@@ -1119,29 +1288,23 @@ exports.participateInGameTransaction = functions.https.onCall(
         // that lands on an "already played" branch above can hand the real
         // result back instead of a dead-end message (see
         // resolveCachedLastResult). Purely additive: does not affect
-        // remaining_part or any existing field.
+        // remaining_part or any existing field. The shop play keeps its own
+        // cache so each play replays its own result.
+        const cachedResultField = shopPlay ? "last_shop_result" : "last_result";
+        const cachedResult = {
+          animation: animationProgress,
+          message,
+          messageBonus,
+          isWin: transactionLotGagne,
+          prize_id: prizeRef ? prizeRef.path : null,
+          recorded_at: now,
+        };
         recordWrite("set", participantDetailRef, {
-          last_result: {
-              animation: animationProgress,
-            message,
-            messageBonus,
-            isWin: transactionLotGagne,
-            prize_id: prizeRef ? prizeRef.path : null,
-            recorded_at: now,
-          },
+          [cachedResultField]: cachedResult,
         });
         transaction.set(
           participantDetailRef,
-          {
-            last_result: {
-              animation: animationProgress,
-              message,
-              messageBonus,
-              isWin: transactionLotGagne,
-              prize_id: prizeRef ? prizeRef.path : null,
-              recorded_at: now,
-            },
-          },
+          {[cachedResultField]: cachedResult},
           { merge: true }
         );
 
@@ -1226,3 +1389,6 @@ exports.participateInGameTransaction = functions.https.onCall(
     }
   }
 );
+
+// Shared with the ad system: same adult rule as minor-restricted games.
+exports.isAdultFromBirthday = isAdultFromBirthday;

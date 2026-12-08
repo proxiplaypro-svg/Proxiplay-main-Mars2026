@@ -14,6 +14,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:firebase_core_platform_interface/test.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
@@ -24,16 +25,26 @@ import 'package:proxi_play/backend/backend.dart';
 import 'package:proxi_play/auth/base_auth_user_provider.dart';
 import 'package:proxi_play/app_state.dart';
 import 'package:proxi_play/components/player_gain_card.dart';
+import 'package:proxi_play/components/list_empty_component_widget.dart';
+import 'package:proxi_play/pages/joueur/parrainage_joueur_page/parrainage_joueur_page_widget.dart';
+import 'package:proxi_play/components/game_qr_code_card_widget.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 import 'package:proxi_play/utils/merchant_game_visibility.dart';
 import 'package:proxi_play/pages/commercant/jeu_detail_commercant_page/jeu_detail_commercant_page_widget.dart';
 import 'package:proxi_play/components/game_prize_deadline_rule.dart';
 import 'package:proxi_play/components/player_tickets_card.dart';
 import 'package:proxi_play/pages/joueur/lots_joueur_page/lots_joueur_page_widget.dart';
+import 'package:proxi_play/pages/joueur/parrainage_commercant_page/parrainage_commercant_page_widget.dart';
 import 'package:proxi_play/components/merchant_pickup_point.dart';
 import 'package:proxi_play/components/merchant_presentation.dart';
 import 'package:proxi_play/components/winner_email_text.dart';
 import 'package:proxi_play/pages/commercant/home_commercant_page/home_commercant_page_widget.dart';
+import 'package:proxi_play/pages/commercant/update_enseigne_commercant_page/update_enseigne_commercant_page_widget.dart';
+import 'package:proxi_play/pages/commercant/update_enseigne_commercant_page/merchant_update_result.dart';
+import 'package:proxi_play/utils/french_phone.dart';
+import 'package:proxi_play/services/merchant_prizes_service.dart';
 import 'package:proxi_play/pages/commercant/jeux_commercant_page/jeux_commercant_page_widget.dart';
+import 'package:proxi_play/pages/commercant/stat_commercant_page/stat_commercant_page_widget.dart';
 import 'package:proxi_play/flutter_flow/internationalization.dart';
 import 'package:proxi_play/pages/joueur/enseigne_detail_joueur_page/enseigne_detail_joueur_page_widget.dart';
 import 'package:proxi_play/pages/joueur/lot_detail_joueur_page/lot_detail_joueur_page_widget.dart';
@@ -43,7 +54,12 @@ import 'package:proxi_play/pages/joueur/lot_detail_joueur_page/lot_detail_joueur
 class _Store extends platform.FirebaseFirestorePlatform {
   final data = <String, Map<String, dynamic>>{};
   final reads = <String>[];
+  final updates = <Map<platform.FieldPath, dynamic>>[];
   final denied = <String>{};
+  Future<void> Function(String path, Map<platform.FieldPath, dynamic> data)?
+      updateHandler;
+  // Single-document reads refused by the security rules.
+  final deniedGets = <String>{};
   @override
   platform.FirebaseFirestorePlatform delegateFor(
           {required FirebaseApp app, required String databaseId}) =>
@@ -69,7 +85,17 @@ class _Document extends platform.DocumentReferencePlatform {
   Future<platform.DocumentSnapshotPlatform> get(
       [platform.GetOptions options = const platform.GetOptions()]) async {
     store.reads.add(path);
+    if (store.deniedGets.contains(path)) {
+      throw FirebaseException(
+          plugin: 'cloud_firestore', code: 'permission-denied');
+    }
     return store.snapshot(path);
+  }
+
+  @override
+  Future<void> update(Map<platform.FieldPath, dynamic> data) async {
+    store.updates.add(data);
+    await store.updateHandler?.call(path, data);
   }
 
   @override
@@ -84,6 +110,41 @@ class _Document extends platform.DocumentReferencePlatform {
   }
 }
 
+class _UpdateMerchantHost extends StatefulWidget {
+  const _UpdateMerchantHost({required this.merchant});
+
+  final EnseignesRecord merchant;
+
+  @override
+  State<_UpdateMerchantHost> createState() => _UpdateMerchantHostState();
+}
+
+class _UpdateMerchantHostState extends State<_UpdateMerchantHost> {
+  bool refreshed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final updated = await Navigator.of(context).push<bool>(
+        MaterialPageRoute(
+          builder: (_) => UpdateEnseigneCommercantPageWidget(
+            enseigneDocument: widget.merchant,
+          ),
+        ),
+      );
+      if (updated == true && mounted) {
+        setState(() => refreshed = true);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        body: Center(child: Text(refreshed ? 'parent refreshed' : 'parent')),
+      );
+}
+
 class _Collection extends platform.CollectionReferencePlatform {
   _Collection(this.store, String path) : super(store, path) {
     parameters['where'] = <List<dynamic>>[];
@@ -95,6 +156,8 @@ class _Collection extends platform.CollectionReferencePlatform {
       store.doc('$path/$documentPath');
   @override
   platform.QueryPlatform where(List<List<dynamic>> conditions) => this;
+  @override
+  platform.QueryPlatform orderBy(Iterable<List<dynamic>> orders) => this;
   @override
   platform.QueryPlatform limit(int limit) => this;
   @override
@@ -134,22 +197,39 @@ class _AuthStore extends auth_platform.FirebaseAuthPlatform {
   @override
   set currentUser(auth_platform.UserPlatform? value) => _currentUser = value;
   @override
-  auth_platform.FirebaseAuthPlatform delegateFor({required FirebaseApp app}) => this;
+  auth_platform.FirebaseAuthPlatform delegateFor({required FirebaseApp app}) =>
+      this;
   @override
-  auth_platform.FirebaseAuthPlatform setInitialValues({auth_platform.InternalUserDetails? currentUser, String? languageCode}) {
+  auth_platform.FirebaseAuthPlatform setInitialValues(
+      {auth_platform.InternalUserDetails? currentUser, String? languageCode}) {
     if (currentUser != null) signIn(currentUser.userInfo.uid);
     return this;
   }
-  void signIn(String uid) => _currentUser = _AuthUser(this, _AuthMultiFactor(this), auth_platform.InternalUserDetails(userInfo: auth_platform.InternalUserInfo(uid: uid, isAnonymous: false, isEmailVerified: true), providerData: const []));
+
+  void signIn(String uid) => _currentUser = _AuthUser(
+      this,
+      _AuthMultiFactor(this),
+      auth_platform.InternalUserDetails(
+          userInfo: auth_platform.InternalUserInfo(
+              uid: uid, isAnonymous: false, isEmailVerified: true),
+          providerData: const []));
   void clearSession() => _currentUser = null;
 }
-class _AuthUser extends auth_platform.UserPlatform { _AuthUser(super.auth, super.multiFactor, super.user); }
-class _AuthMultiFactor extends auth_platform.MultiFactorPlatform { _AuthMultiFactor(super.auth); }
+
+class _AuthUser extends auth_platform.UserPlatform {
+  _AuthUser(super.auth, super.multiFactor, super.user);
+}
+
+class _AuthMultiFactor extends auth_platform.MultiFactorPlatform {
+  _AuthMultiFactor(super.auth);
+}
 
 class _Functions extends functions_platform.FirebaseFunctionsPlatform {
   _Functions() : super(null, 'europe-west1');
   late Future<dynamic> Function(dynamic) handler;
   Future<dynamic> Function(dynamic)? prizeHandler;
+  Future<dynamic> Function(dynamic)? searchHandler;
+  final named = <String, Future<dynamic> Function(dynamic)>{};
   @override
   functions_platform.FirebaseFunctionsPlatform delegateFor(
           {FirebaseApp? app, required String region}) =>
@@ -166,11 +246,18 @@ class _Callable extends functions_platform.HttpsCallablePlatform {
       : super(functions, null, name, options, null);
   @override
   Future<dynamic> call([dynamic parameters]) {
+    final fake = functions as _Functions;
+    final namedHandler = fake.named[name];
+    if (namedHandler != null) return namedHandler(parameters);
+    if (name == 'searchMerchantPrizeCodes' && fake.searchHandler != null) {
+      return fake.searchHandler!(parameters);
+    }
     if (name != 'getMerchantGames' && name != 'getMerchantPrizes') {
       throw StateError('Unexpected callable $name');
     }
-    final fake = functions as _Functions;
-    return (name == 'getMerchantPrizes' ? fake.prizeHandler ?? fake.handler : fake.handler)(parameters);
+    return (name == 'getMerchantPrizes'
+        ? fake.prizeHandler ?? fake.handler
+        : fake.handler)(parameters);
   }
 }
 
@@ -251,9 +338,14 @@ void main() {
   });
   setUp(() {
     calls.prizeHandler = null;
+    calls.searchHandler = null;
+    calls.named.clear();
     store.data.clear();
     store.reads.clear();
+    store.updates.clear();
     store.denied.clear();
+    store.deniedGets.clear();
+    store.updateHandler = null;
     calls.handler = (_) async => throw StateError('Unexpected call');
     auth.signIn('gains-player');
   });
@@ -275,9 +367,15 @@ void main() {
         'google_rating': 4.6,
         'google_reviews_count': 73,
       };
-  Future<void> pump(WidgetTester tester, Widget child,
-      {double width = 390, double scale = 1}) async {
-    tester.view.physicalSize = Size(width, 844);
+  Future<void> pump(
+    WidgetTester tester,
+    Widget child, {
+    double width = 390,
+    double height = 844,
+    double scale = 1,
+    TargetPlatform? platform,
+  }) async {
+    tester.view.physicalSize = Size(width, height);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -292,6 +390,7 @@ void main() {
         ],
         locale: const Locale('fr'),
         theme: ThemeData(
+            platform: platform,
             fontFamily: 'TestSans',
             colorScheme: ColorScheme.fromSeed(seedColor: merchantAccent),
             scaffoldBackgroundColor: const Color(0xFFF7F5F8)),
@@ -516,13 +615,14 @@ void main() {
           width: 320,
           scale: 2);
       if (deadline == null) {
-        expect(find.textContaining('Lot à utiliser avant le'), findsNothing);
+        expect(find.textContaining('Lot à retirer ou utiliser avant le'),
+            findsNothing);
         expect(find.byIcon(Icons.calendar_today_outlined), findsNothing);
         expect(tester.getTopLeft(find.text('Suite des règles')).dy, 0);
       } else {
         expect(
             find.text(
-                'Lot à utiliser avant le ${deadline.year == 2026 ? '31/10/2026' : '02/01/2020'}'),
+                'Lot à retirer ou utiliser avant le ${deadline.year == 2026 ? '31/10/2026' : '02/01/2020'}'),
             findsOneWidget);
         expect(find.byIcon(Icons.calendar_today_outlined), findsOneWidget);
       }
@@ -559,8 +659,16 @@ void main() {
               now.add(Duration(days: state == 'finished' ? -1 : 5))),
       }, ref('games/manage'));
       expect(canManageFinishedMerchantGame(game), state == 'finished');
-      store.data['prizes/existing-code'] = {'name': 'Lot gagné', 'claim_code': 'ABC123', 'claimed': true};
-      calls.handler = (_) async => {'ids': state == 'finished' ? ['existing-code'] : <String>[], 'hasMore': false, 'cursor': ''};
+      store.data['prizes/existing-code'] = {
+        'name': 'Lot gagné',
+        'claim_code': 'ABC123',
+        'claimed': true
+      };
+      calls.handler = (_) async => {
+            'ids': state == 'finished' ? ['existing-code'] : <String>[],
+            'hasMore': false,
+            'cursor': ''
+          };
       await pump(tester,
           JeuDetailCommercantPageWidget(gameDoc: game, enseigneDoc: null),
           width: 320, scale: 2);
@@ -577,7 +685,10 @@ void main() {
               'La suppression retire le jeu de votre liste, sans effacer les statistiques.'),
           matcher);
       await tester.scrollUntilVisible(
-          find.text(state == 'finished' ? 'Code: ABC123' : "Aucun code gagnant pour l'instant"), 300,
+          find.text(state == 'finished'
+              ? 'Code: ABC123'
+              : "Aucun code gagnant pour l'instant"),
+          300,
           scrollable: find.byType(Scrollable).first);
       expect(find.text('Actualiser les lots'), findsNothing);
       expect(tester.takeException(), isNull);
@@ -615,31 +726,115 @@ void main() {
     }
   });
 
+  group('Statistiques commerçant sans jeu terminé', () {
+    for (final width in [320.0, 360.0, 390.0]) {
+      for (final scale in [1.0, 1.3]) {
+        testWidgets(
+            '${width.toInt()} px, texte x$scale : état vide affiché, sans '
+            'erreur de mise en page', (tester) async {
+          calls.handler =
+              (_) async => {'ids': <String>[], 'cursor': '', 'hasMore': false};
+          await pump(tester, const StatCommercantPageWidget(),
+              width: width, height: 760, scale: scale);
+          expect(tester.takeException(), isNull,
+              reason: 'liste vide : aucune hauteur infinie');
+          await tester.scrollUntilVisible(
+              find.text('Aucun jeu terminé'), 200,
+              scrollable: find.byType(Scrollable).first);
+          expect(find.text('Aucun jeu terminé'), findsOneWidget);
+          expect(find.text('Vos jeux terminés apparaîtront ici'),
+              findsOneWidget);
+          expect(find.text('Participations'), findsOneWidget,
+              reason: 'le reste de la page reste affiché');
+          expect(tester.takeException(), isNull);
+          await tester.pumpWidget(const SizedBox.shrink());
+        });
+      }
+    }
+  });
 
-  for (final scenario in ['invalid', 'claimed', 'expired', 'network', 'slow', 'timeout', 'dispose', 'navigate']) {
-    testWidgets('winning code $scenario restores controls and ignores late results', (tester) async {
+  testWidgets('merchant home empty games state is compact on phone viewports',
+      (tester) async {
+    calls.handler = (_) async => {
+          'ids': <String>[],
+          'hasMore': false,
+          'cursor': '',
+        };
+    for (final viewport in [
+      (width: 320.0, height: 640.0, platform: TargetPlatform.android),
+      (width: 430.0, height: 932.0, platform: TargetPlatform.iOS),
+    ]) {
+      await pump(
+        tester,
+        const HomeCommercantPageWidget(),
+        width: viewport.width,
+        height: viewport.height,
+        platform: viewport.platform,
+      );
+
+      final emptyState =
+          find.byKey(const ValueKey('merchant-home-games-empty'));
+      expect(emptyState, findsOneWidget);
+      expect(find.text('Aucun jeu en cours'), findsOneWidget);
+      expect(find.text('Les prochains jeux apparaîtront ici.'), findsOneWidget);
+      expect(tester.getSize(emptyState).height, lessThan(100));
+      expect(tester.getRect(emptyState).bottom, lessThan(viewport.height));
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
+  });
+
+  for (final scenario in [
+    'invalid',
+    'claimed',
+    'expired',
+    'network',
+    'slow',
+    'timeout',
+    'dispose',
+    'navigate'
+  ]) {
+    testWidgets(
+        'winning code $scenario restores controls and ignores late results',
+        (tester) async {
       final previousUser = currentUser;
       currentUser = _GainsUser();
       addTearDown(() => currentUser = previousUser);
-      calls.handler = (_) async => {'ids': <String>[], 'cursor': '', 'hasMore': false};
+      calls.handler =
+          (_) async => {'ids': <String>[], 'cursor': '', 'hasMore': false};
       final pending = Completer<dynamic>();
       var count = 0;
-      calls.prizeHandler = (_) { count++; return pending.future; };
+      calls.prizeHandler = (_) {
+        count++;
+        return pending.future;
+      };
       store.data['prizes/check'] = {
         'claim_code': 'ABC123',
         'claimed': scenario == 'claimed',
-        if (scenario == 'expired') 'usage_deadline': Timestamp.fromDate(DateTime(2020)),
+        if (scenario == 'expired')
+          'usage_deadline': Timestamp.fromDate(DateTime(2020)),
       };
       await pump(tester, const HomeCommercantPageWidget());
       await tester.enterText(find.byType(TextFormField), 'abc123');
-      final buttonSize = tester.getSize(find.widgetWithText(ElevatedButton, 'V\u00e9rifier'));
+      final buttonSize =
+          tester.getSize(find.widgetWithText(ElevatedButton, 'V\u00e9rifier'));
       await tester.tap(find.text('V\u00e9rifier'));
       await tester.tap(find.text('V\u00e9rifier'));
       await tester.pump();
       expect(find.text('V\u00e9rification...'), findsOneWidget);
-      expect(tester.widget<TextFormField>(find.byType(TextFormField)).enabled, isFalse);
-      expect(tester.widget<ElevatedButton>(find.widgetWithText(ElevatedButton, 'V\u00e9rification...')).onPressed, isNull);
-      expect(tester.getSize(find.widgetWithText(ElevatedButton, 'V\u00e9rification...')), buttonSize);
+      expect(tester.widget<TextFormField>(find.byType(TextFormField)).enabled,
+          isFalse);
+      expect(
+          tester
+              .widget<ElevatedButton>(
+                  find.widgetWithText(ElevatedButton, 'V\u00e9rification...'))
+              .onPressed,
+          isNull);
+      expect(
+          tester.getSize(
+              find.widgetWithText(ElevatedButton, 'V\u00e9rification...')),
+          buttonSize);
       expect(count, 1);
       if (scenario == 'slow') {
         await tester.pump(const Duration(seconds: 2));
@@ -649,17 +844,28 @@ void main() {
       if (scenario == 'dispose') {
         await tester.pumpWidget(const SizedBox());
       } else if (scenario == 'navigate') {
-        Navigator.of(tester.element(find.byType(TextFormField))).push(MaterialPageRoute<void>(builder: (_) => const Scaffold(body: Text('Other page'))));
+        Navigator.of(tester.element(find.byType(TextFormField))).push(
+            MaterialPageRoute<void>(
+                builder: (_) => const Scaffold(body: Text('Other page'))));
         await tester.pump();
       } else if (scenario == 'timeout') {
         await tester.pump(const Duration(seconds: 16));
         await tester.pumpAndSettle();
-        expect(find.text('Impossible de v\u00e9rifier le code pour le moment. R\u00e9essayez.'), findsOneWidget);
+        expect(
+            find.text(
+                'Impossible de v\u00e9rifier le code pour le moment. R\u00e9essayez.'),
+            findsOneWidget);
       }
       if (scenario == 'network') {
         pending.completeError(StateError('network unavailable'));
       } else {
-        pending.complete({'ids': ['claimed', 'expired'].contains(scenario) ? ['check'] : <String>[], 'cursor': '', 'hasMore': false});
+        pending.complete({
+          'ids': ['claimed', 'expired'].contains(scenario)
+              ? ['check']
+              : <String>[],
+          'cursor': '',
+          'hasMore': false
+        });
       }
       await tester.pumpAndSettle();
       if (scenario == 'dispose' || scenario == 'navigate') {
@@ -668,16 +874,22 @@ void main() {
         final message = switch (scenario) {
           'claimed' => 'Ce lot a d\u00e9j\u00e0 \u00e9t\u00e9 retir\u00e9.',
           'expired' => 'Ce code a expir\u00e9.',
-          'network' || 'timeout' => 'Impossible de v\u00e9rifier le code pour le moment. R\u00e9essayez.',
+          'network' ||
+          'timeout' =>
+            'Impossible de v\u00e9rifier le code pour le moment. R\u00e9essayez.',
           _ => 'Code invalide',
         };
         expect(find.text(message), findsOneWidget);
         await tester.tap(find.text('Fermer'));
         await tester.pumpAndSettle();
-        expect(tester.widget<TextFormField>(find.byType(TextFormField)).enabled, isTrue);
+        expect(tester.widget<TextFormField>(find.byType(TextFormField)).enabled,
+            isTrue);
         expect(find.text('V\u00e9rifier'), findsOneWidget);
         // A timeout must permit retry; a late first response cannot replace it.
-        calls.prizeHandler = (_) async { count++; return {'ids': <String>[], 'cursor': '', 'hasMore': false}; };
+        calls.prizeHandler = (_) async {
+          count++;
+          return {'ids': <String>[], 'cursor': '', 'hasMore': false};
+        };
         await tester.tap(find.text('V\u00e9rifier'));
         await tester.pumpAndSettle();
         expect(count, 2);
@@ -688,20 +900,33 @@ void main() {
     });
   }
 
-  testWidgets('winning code valid navigates without writing or claiming', (tester) async {
+  testWidgets('winning code valid navigates without writing or claiming',
+      (tester) async {
     final previousUser = currentUser;
     currentUser = _GainsUser();
     addTearDown(() => currentUser = previousUser);
-    calls.handler = (_) async => {'ids': <String>[], 'cursor': '', 'hasMore': false};
-    calls.prizeHandler = (_) async => {'ids': ['check'], 'cursor': '', 'hasMore': false};
-    store.data['prizes/check'] = {'claim_code': 'ABC123', 'claimed': false, 'name': 'Test prize'};
+    calls.handler =
+        (_) async => {'ids': <String>[], 'cursor': '', 'hasMore': false};
+    calls.prizeHandler = (_) async => {
+          'ids': ['check'],
+          'cursor': '',
+          'hasMore': false
+        };
+    store.data['prizes/check'] = {
+      'claim_code': 'ABC123',
+      'claimed': false,
+      'name': 'Test prize'
+    };
     PrizesRecord? received;
     final router = GoRouter(routes: [
       GoRoute(path: '/', builder: (_, __) => const HomeCommercantPageWidget()),
-      GoRoute(path: '/validate', name: 'ValidationLotCommercantPage', builder: (_, state) {
-        received = (state.extra as Map)['prize'] as PrizesRecord;
-        return const Scaffold(body: Text('Confirmation s\u00e9par\u00e9e'));
-      }),
+      GoRoute(
+          path: '/validate',
+          name: 'ValidationLotCommercantPage',
+          builder: (_, state) {
+            received = (state.extra as Map)['prize'] as PrizesRecord;
+            return const Scaffold(body: Text('Confirmation s\u00e9par\u00e9e'));
+          }),
     ]);
     addTearDown(router.dispose);
     await pump(tester, MaterialApp.router(routerConfig: router));
@@ -1111,6 +1336,182 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  group('Informations pratiques : liens externes', () {
+    Map<String, dynamic> withLinks() => {
+          ...complete(),
+          'instagram_link': '@lunique.dk',
+          'facebook_link': 'https://www.facebook.com/lunique',
+          'twitter_link': '@lunique',
+        };
+    final logos = <String, (FaIconData, Color)>{
+      'Site web': (FontAwesomeIcons.globe, merchantAccent),
+      'Instagram': (FontAwesomeIcons.instagram, const Color(0xFFE4405F)),
+      'Facebook': (FontAwesomeIcons.facebook, const Color(0xFF1877F2)),
+      'X': (FontAwesomeIcons.xTwitter, const Color(0xFF000000)),
+    };
+
+    Future<void> showLinks(WidgetTester tester, Map<String, dynamic> data,
+        {double width = 390,
+        double scale = 1,
+        TargetPlatform? platform}) async {
+      store.data['enseignes/shop'] = data;
+      await pump(
+          tester, EnseigneDetailJoueurPageWidget(enseigneDoc: merchant(data)),
+          width: width, scale: scale, platform: platform);
+      await tester.scrollUntilVisible(find.text('Horaires'), 300,
+          scrollable: find.byType(Scrollable).first);
+      await tester.pumpAndSettle();
+    }
+
+    const contactKeys = [
+      'merchant-contact-directions',
+      'merchant-contact-phone',
+      'merchant-link-Site web',
+      'merchant-link-Instagram',
+      'merchant-link-Facebook',
+      'merchant-link-X',
+    ];
+
+    testWidgets('logos officiels seuls, sans libellé visible ni cadre',
+        (tester) async {
+      await showLinks(tester, withLinks());
+      for (final MapEntry(key: label, value: (logo, color)) in logos.entries) {
+        final button = find.byKey(Key('merchant-link-$label'));
+        expect(button, findsOneWidget, reason: label);
+        expect(find.descendant(of: button, matching: find.text(label)),
+            findsNothing,
+            reason: 'logo seul');
+        final icon = tester.widget<FaIcon>(
+            find.descendant(of: button, matching: find.byType(FaIcon)));
+        expect(icon.icon, logo.data, reason: label);
+        expect(icon.color, color, reason: label);
+        expect(tester.widget<IconButton>(button).onPressed, isNotNull,
+            reason: 'ouverture externe conservée');
+      }
+      // Itinéraire et téléphone gardent icône et texte.
+      final directions = find.byKey(const Key('merchant-contact-directions'));
+      expect(find.descendant(of: directions, matching: find.text('Itinéraire')),
+          findsOneWidget);
+      expect(
+          find.descendant(
+              of: directions, matching: find.byIcon(Icons.directions_outlined)),
+          findsOneWidget);
+      final phone = find.byKey(const Key('merchant-contact-phone'));
+      expect(find.descendant(of: phone, matching: find.text('03 28 00 00 00')),
+          findsOneWidget);
+      expect(
+          find.descendant(
+              of: phone, matching: find.byIcon(Icons.phone_outlined)),
+          findsOneWidget);
+      // Plus aucun bouton encadré ni fond dans la section.
+      expect(find.byType(OutlinedButton), findsNothing);
+      for (final key in contactKeys) {
+        final style = switch (tester.widget(find.byKey(Key(key)))) {
+          final TextButton b => b.style,
+          final IconButton b => b.style,
+          _ => null,
+        };
+        expect(style?.side?.resolve({}), isNull, reason: key);
+        expect(style?.backgroundColor?.resolve({}), Colors.transparent,
+            reason: key);
+      }
+      expect(find.byIcon(Icons.open_in_new_rounded), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('destinations inchangées (site, réseaux, itinéraire, appel)',
+        (tester) async {
+      final src = File(
+              'lib/pages/joueur/enseigne_detail_joueur_page/enseigne_detail_joueur_page_widget.dart')
+          .readAsStringSync();
+      expect(src.contains('onPressed: () => openMerchantExternalLink(url)'),
+          isTrue);
+      expect(
+          src.contains(
+              "'https://www.google.com/maps/search/?api=1&query=\${Uri.encodeComponent(address)}'"),
+          isTrue);
+      expect(src.contains("launchURL('tel:\${merchant.phoneNumber.trim()}')"),
+          isTrue);
+    });
+
+    testWidgets('contacts puis logos sociaux sur une seconde ligne non cassée',
+        (tester) async {
+      await showLinks(tester, withLinks(), width: 320, scale: 1.6);
+      final contactRow = find.byKey(const Key('merchant-contact-row'));
+      final socialRow = find.byKey(const Key('merchant-social-row'));
+      expect(contactRow, findsOneWidget);
+      expect(socialRow, findsOneWidget);
+      expect(tester.getRect(socialRow).top,
+          greaterThan(tester.getRect(contactRow).bottom));
+      final socialCenters = logos.keys
+          .map((label) =>
+              tester.getCenter(find.byKey(Key('merchant-link-$label'))).dy)
+          .toSet();
+      expect(socialCenters, hasLength(1),
+          reason: 'les logos sociaux ne reviennent jamais à la ligne');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('seuls les moyens de contact renseignés sont affichés',
+        (tester) async {
+      await showLinks(tester, {
+        ...complete(),
+        'site_web_url': '   ',
+        'facebook_link': 'lunique',
+        'phone_number': ' ',
+      });
+      expect(find.byKey(const Key('merchant-link-Site web')), findsNothing);
+      expect(find.byKey(const Key('merchant-link-Instagram')), findsNothing);
+      expect(find.byKey(const Key('merchant-link-Facebook')), findsOneWidget);
+      expect(find.byKey(const Key('merchant-link-X')), findsNothing);
+      expect(find.byKey(const Key('merchant-contact-phone')), findsNothing);
+      expect(
+          find.byKey(const Key('merchant-contact-directions')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('sans adresse : pas d’itinéraire', (tester) async {
+      await showLinks(tester, {
+        ...complete(),
+        'address': '',
+        'city': '',
+        'area_code': '',
+      });
+      expect(
+          find.byKey(const Key('merchant-contact-directions')), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+      for (final width in [320.0, 360.0, 390.0]) {
+        for (final scale in [1.0, 1.3, 1.6]) {
+          testWidgets(
+              '${platform.name} ${width.toInt()} px, texte x$scale : retour à la '
+              'ligne, cibles tactiles d’au moins 44 px, sans débordement',
+              (tester) async {
+            await showLinks(tester, withLinks(),
+                width: width, scale: scale, platform: platform);
+            expect(tester.takeException(), isNull);
+            for (final key in contactKeys) {
+              final rect = tester.getRect(find.byKey(Key(key)));
+              expect(rect.height, greaterThanOrEqualTo(44), reason: key);
+              expect(rect.width, greaterThanOrEqualTo(44), reason: key);
+              expect(rect.right, lessThanOrEqualTo(width), reason: key);
+            }
+            final handle = tester.ensureSemantics();
+            for (final label in logos.keys) {
+              expect(
+                  tester.getSemantics(find.byKey(Key('merchant-link-$label'))),
+                  isSemantics(label: label, isButton: true),
+                  reason: 'icône seule annoncée');
+            }
+            handle.dispose();
+          });
+        }
+      }
+    }
+  });
+
   testWidgets(
       'detail without description, rating, images or hours invents no content',
       (tester) async {
@@ -1341,6 +1742,8 @@ void main() {
     expect(find.byKey(const ValueKey('lot-game-hero')), findsNothing);
     await tester.scrollUntilVisible(find.text('Copier le code'), 200,
         scrollable: find.byType(Scrollable).first);
+    await tester.ensureVisible(find.text('Copier le code'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Copier le code'));
     await tester.pumpAndSettle();
     expect(copied, code);
@@ -1429,6 +1832,97 @@ void main() {
   });
 
   testWidgets(
+      'merchant winning-code suggestions come from the server search and are filtered',
+      (tester) async {
+    final previousUser = currentUser;
+    currentUser = _GainsUser();
+    addTearDown(() => currentUser = previousUser);
+    var prizeLoads = 0;
+    final prefixes = <String>[];
+    calls.handler =
+        (_) async => {'ids': <String>[], 'cursor': '', 'hasMore': false};
+    // The server already scopes results; the client re-checks them anyway.
+    calls.searchHandler = (parameters) async {
+      prizeLoads++;
+      prefixes.add((parameters as Map)['prefix'] as String);
+      return {
+        'ids': [
+          for (var i = 0; i < 6; i++) 'available_$i',
+          'claimed',
+          'expired',
+          'platform',
+          'partner',
+          'denied',
+        ],
+      };
+    };
+    // A suggestion refused by the rules must not hide the other ones.
+    store.deniedGets.add('prizes/denied');
+    final owner = FirebaseFirestore.instance.doc('users/gains-player');
+    for (var i = 0; i < 6; i++) {
+      store.data['prizes/available_$i'] = {
+        'claim_code': 'ab-c00$i',
+        'owner_id': owner,
+        'claimed': false,
+        'name': 'Lot $i',
+      };
+    }
+    store.data['prizes/claimed'] = {
+      'claim_code': 'ABC999',
+      'owner_id': owner,
+      'claimed': true
+    };
+    store.data['prizes/expired'] = {
+      'claim_code': 'ABC998',
+      'owner_id': owner,
+      'usage_deadline': Timestamp.fromDate(DateTime(2020))
+    };
+    store.data['prizes/platform'] = {
+      'claim_code': 'ABC997',
+      'owner_id': owner,
+      'fulfillment_type': 'platform'
+    };
+    store.data['prizes/partner'] = {
+      'claim_code': 'ABC996',
+      'owner_id': owner,
+      'fulfillment_type': 'partner'
+    };
+
+    await pump(tester, const HomeCommercantPageWidget());
+    await tester.enterText(find.byType(TextFormField), 'a- bc');
+    await tester.pump(const Duration(milliseconds: 199));
+    expect(prizeLoads, 0);
+    await tester.pump(const Duration(milliseconds: 1));
+    await tester.pumpAndSettle();
+    expect(prizeLoads, 1);
+    expect(prefixes, ['ABC']);
+    expect(find.text('ab-c000'), findsOneWidget);
+    expect(find.text('ABC999'), findsNothing);
+    expect(find.text('ABC998'), findsNothing);
+    expect(find.text('ABC997'), findsNothing);
+    expect(find.text('ABC996'), findsNothing);
+    expect(
+        find.text('Suggestions indisponibles. Vous pouvez verifier le code.'),
+        findsNothing);
+
+    await tester.enterText(find.byType(TextFormField), 'abc0');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(prefixes, ['ABC', 'ABC0']);
+    await tester.tap(find.text('ab-c000'));
+    await tester.pump();
+    expect(
+        tester
+            .widget<TextFormField>(find.byType(TextFormField))
+            .controller!
+            .text,
+        'ABC000');
+    expect(find.text('ab-c001'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
       'failed schedule loads are handled even before the section becomes visible',
       (tester) async {
     store.data['enseignes/shop'] = complete();
@@ -1446,5 +1940,919 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Horaires indisponibles'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  // An Android accessibility service (antivirus, cleaner...) turns semantics
+  // on. A semantics failure then breaks every frame of a debug build, so the
+  // page actions must stay usable with semantics enabled.
+  testWidgets(
+      'merchant referral actions respond while accessibility semantics are on',
+      (tester) async {
+    final semantics = tester.ensureSemantics();
+
+    final shared = <String>[];
+    final clipboard = <String>[];
+    tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        clipboard.add((call.arguments as Map)['text'] as String);
+      }
+      return null;
+    });
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('dev.fluttercommunity.plus/share'), (call) async {
+      shared.add(call.method);
+      return 'dev.fluttercommunity.plus/share/unavailable';
+    });
+    addTearDown(() {
+      tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, null);
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          const MethodChannel('dev.fluttercommunity.plus/share'), null);
+    });
+    calls.named['generateMerchantReferralCode'] =
+        (_) async => {'code': 'P8RWGZ53'};
+    store.data['app_config/merchant_referral'] = {'enabled': true};
+
+    await pump(tester, const ParrainageCommercantPageWidget());
+    expect(tester.takeException(), isNull);
+    expect(find.text('P8RWGZ53'), findsOneWidget);
+    // Tracking: titled section and a compact empty state, no lone grey icon.
+    expect(find.text('Suivi de vos parrainages'), findsOneWidget);
+    expect(find.byKey(const Key('merchant-referral-tracking-empty')),
+        findsOneWidget);
+    expect(find.byIcon(Icons.inbox_rounded), findsNothing);
+
+    await tester.ensureVisible(find.text('Voir les conditions du programme'));
+    await tester.tap(find.text('Voir les conditions du programme'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    // Conditions not yet published: the embedded copy, clearly flagged.
+    expect(find.byKey(const ValueKey('merchant-referral-conditions')),
+        findsOneWidget);
+    expect(find.byKey(const ValueKey('merchant-referral-conditions-notice')),
+        findsOneWidget);
+    await tester.tap(find.text('Fermer'));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('Copier le code'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Copier le code'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(clipboard, ['P8RWGZ53']);
+    expect(find.text('Code copié'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Partager'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Partager'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(shared, isNotEmpty);
+    semantics.dispose();
+  });
+
+  // Conditions du parrainage commercant (1.1.4) : lues dans Firestore a
+  // chaque ouverture, une modification s'affiche sans mise a jour de l'app,
+  // un echec de lecture est signale, et l'interrupteur n'y joue aucun role.
+  testWidgets(
+      'merchant referral conditions come from Firestore and follow its changes',
+      (tester) async {
+    const configPath = 'app_config/merchant_referral';
+    calls.named['generateMerchantReferralCode'] =
+        (_) async => {'code': 'P8RWGZ53'};
+    Map<String, dynamic> config(int version, String lastLine) => {
+          'enabled': false,
+          'conditions': {
+            'version': version,
+            'format': 'plain_v1',
+            'title': 'Conditions du programme de parrainage commerçant',
+            'text': 'Premier paragraphe.\n\n- Point A\n- Point B\n\n$lastLine',
+            'effective_at': Timestamp.fromDate(DateTime(2026, 11, 20, 12)),
+            'updated_at': Timestamp.fromDate(DateTime(2026, 11, 20, 12)),
+          },
+        };
+    addTearDown(() {
+      store.deniedGets.remove(configPath);
+      store.data.remove(configPath);
+    });
+    Future<void> openConditions() async {
+      await tester.ensureVisible(find.text('Voir les conditions du programme'));
+      await tester.tap(find.text('Voir les conditions du programme'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+
+    Future<void> close() async {
+      await tester.tap(find.text('Fermer'));
+      await tester.pumpAndSettle();
+    }
+
+    final updatesBefore = store.updates.length;
+    store.data[configPath] = config(1, 'Ancienne règle.');
+    await pump(tester, const ParrainageCommercantPageWidget());
+    await openConditions();
+    expect(find.text('Conditions du programme de parrainage commerçant'),
+        findsOneWidget);
+    expect(find.text('Version 1 · en vigueur depuis le 20/11/2026'),
+        findsOneWidget);
+    expect(find.text('Premier paragraphe.'), findsOneWidget);
+    expect(find.text('Point A'), findsOneWidget);
+    expect(find.text('Point B'), findsOneWidget);
+    expect(find.text('Ancienne règle.'), findsOneWidget);
+    expect(find.byKey(const ValueKey('merchant-referral-conditions-notice')),
+        findsNothing);
+    await close();
+
+    // Publication d'une nouvelle version : affichee a la prochaine ouverture.
+    store.data[configPath] = config(2, 'Nouvelle règle.');
+    await openConditions();
+    expect(find.text('Nouvelle règle.'), findsOneWidget);
+    expect(find.text('Ancienne règle.'), findsNothing);
+    expect(find.text('Version 2 · en vigueur depuis le 20/11/2026'),
+        findsOneWidget);
+    await close();
+
+    // Lecture impossible : copie integree, signalee, puis « Réessayer ».
+    store.deniedGets.add(configPath);
+    await openConditions();
+    expect(find.byKey(const ValueKey('merchant-referral-conditions-notice')),
+        findsOneWidget);
+    expect(find.textContaining('version intégrée à l’application'),
+        findsOneWidget);
+    expect(find.text('Un commerçant ne peut pas se parrainer lui-même.'),
+        findsOneWidget);
+    expect(find.text('Nouvelle règle.'), findsNothing);
+    store.deniedGets.remove(configPath);
+    await tester.tap(find.text('Réessayer'));
+    await tester.pumpAndSettle();
+    expect(find.text('Nouvelle règle.'), findsOneWidget);
+    expect(find.byKey(const ValueKey('merchant-referral-conditions-notice')),
+        findsNothing);
+    await close();
+
+    // L'app n'ecrit jamais ce document (ni enabled, ni conditions).
+    expect(store.updates.length, updatesBefore);
+  });
+
+  // Ferme par defaut (1.1.4) : seul enabled == true ouvre le programme sur
+  // la page ; aucun code n'est demande sinon.
+  testWidgets('merchant referral page stays closed unless enabled is true',
+      (tester) async {
+    const configPath = 'app_config/merchant_referral';
+    var codeRequests = 0;
+    calls.named['generateMerchantReferralCode'] = (_) async {
+      codeRequests += 1;
+      return {'code': 'P8RWGZ53'};
+    };
+    addTearDown(() => store.data.remove(configPath));
+    for (final config in <Map<String, dynamic>?>[
+      null,
+      {},
+      {'enabled': 'true'},
+      {'enabled': null},
+    ]) {
+      if (config == null) {
+        store.data.remove(configPath);
+      } else {
+        store.data[configPath] = config;
+      }
+      await pump(tester, const ParrainageCommercantPageWidget());
+      expect(tester.takeException(), isNull);
+      expect(
+          find.text('Le programme de parrainage est temporairement '
+              'indisponible. Votre historique reste accessible.'),
+          findsOneWidget,
+          reason: '$config');
+      expect(find.text('Copier le code'), findsNothing, reason: '$config');
+    }
+    expect(codeRequests, 0);
+  });
+
+  // "Suggestions indisponibles" covered three different situations; the
+  // merchant now sees which one, and can always type the full code.
+  testWidgets(
+      'winning-code suggestions distinguish no result, network and service errors',
+      (tester) async {
+    final previousUser = currentUser;
+    currentUser = _GainsUser();
+    addTearDown(() => currentUser = previousUser);
+    calls.handler =
+        (_) async => {'ids': <String>[], 'cursor': '', 'hasMore': false};
+    Object? failure;
+    calls.searchHandler = (_) async {
+      if (failure != null) throw failure;
+      return {'ids': <String>[]};
+    };
+    const network =
+        'Pas de connexion : suggestions indisponibles. Saisissez le code complet puis vérifiez-le.';
+    const service =
+        'Service de suggestions indisponible. Saisissez le code complet puis vérifiez-le.';
+
+    await pump(tester, const HomeCommercantPageWidget());
+    Future<void> type(String code) async {
+      await tester.enterText(find.byType(TextFormField), code);
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pumpAndSettle();
+    }
+
+    await type('NOPE0');
+    expect(find.text('Aucun code correspondant'), findsOneWidget);
+
+    failure = functions_platform.FirebaseFunctionsException(
+        code: 'unavailable', message: 'offline');
+    await type('NOPE00');
+    expect(find.text(network), findsOneWidget);
+
+    failure = functions_platform.FirebaseFunctionsException(
+        code: 'not-found', message: 'function not deployed');
+    await type('NOPE000');
+    expect(find.text(service), findsOneWidget);
+
+    failure = functions_platform.FirebaseFunctionsException(
+        code: 'failed-precondition', message: 'index building');
+    await type('NOPE0000');
+    expect(find.text(service), findsOneWidget);
+    // Manual entry and direct verification stay available.
+    expect(find.text('Vérifier'), findsOneWidget);
+    expect(
+        tester
+            .widget<TextFormField>(find.byType(TextFormField))
+            .controller!
+            .text,
+        'NOPE0000');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a claimed code is suggested and flagged "Déjà retiré"',
+      (tester) async {
+    final previousUser = currentUser;
+    currentUser = _GainsUser();
+    addTearDown(() => currentUser = previousUser);
+    calls.handler =
+        (_) async => {'ids': <String>[], 'cursor': '', 'hasMore': false};
+    calls.searchHandler = (_) async => {
+          'ids': ['open', 'collected']
+        };
+    final owner = FirebaseFirestore.instance.doc('users/gains-player');
+    store.data['prizes/open'] = {
+      'claim_code': '3D14OPEN',
+      'owner_id': owner,
+      'claimed': false,
+      'name': 'Lot à remettre',
+    };
+    store.data['prizes/collected'] = {
+      'claim_code': '3D14B0B5E4FDF892FC0D',
+      'owner_id': owner,
+      'claimed': true,
+      'name': 'Une bouteille de Champagne',
+    };
+    await pump(tester, const HomeCommercantPageWidget());
+    await tester.enterText(find.byType(TextFormField), '3D14');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(find.text('3D14OPEN'), findsOneWidget);
+    expect(find.text('3D14B0B5E4FDF892FC0D'), findsOneWidget);
+    expect(find.text('Déjà retiré'), findsOneWidget);
+    expect(find.text('Aucun code correspondant'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  group('winning-code search progress', () {
+    late Map<String, Completer<Map<String, Object>>> pending;
+    setUp(() {
+      pending = {};
+      calls.handler =
+          (_) async => {'ids': <String>[], 'cursor': '', 'hasMore': false};
+      // Each prefix answers only when the test completes it.
+      calls.searchHandler = (parameters) {
+        final prefix = (parameters as Map)['prefix'] as String;
+        return (pending[prefix] = Completer<Map<String, Object>>()).future;
+      };
+      final owner = FirebaseFirestore.instance.doc('users/gains-player');
+      for (final code in ['ABCD0001', 'ABCE0002', 'ABCD0003']) {
+        store.data['prizes/$code'] = {
+          'claim_code': code,
+          'owner_id': owner,
+          'claimed': false,
+          'name': 'Lot $code',
+        };
+      }
+    });
+    Future<void> open(WidgetTester tester) async {
+      final previousUser = currentUser;
+      currentUser = _GainsUser();
+      addTearDown(() => currentUser = previousUser);
+      await pump(tester, const HomeCommercantPageWidget());
+    }
+
+    Future<void> type(WidgetTester tester, String code) async {
+      await tester.enterText(find.byType(TextFormField), code);
+      await tester.pump(const Duration(milliseconds: 200)); // debounce
+    }
+
+    const searching = 'Recherche en cours…';
+
+    testWidgets('a slow search shows the indicator, then the results',
+        (tester) async {
+      await open(tester);
+      await type(tester, 'ABC');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text(searching), findsNothing,
+          reason: 'no indicator for a quick answer window');
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text(searching), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      pending['ABC']!.complete({
+        'ids': ['ABCD0001', 'ABCE0002']
+      });
+      await tester.pump();
+      await tester.pump();
+      expect(find.text(searching), findsNothing);
+      expect(find.text('ABCD0001'), findsOneWidget);
+      expect(find.text('ABCE0002'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('a fast answer never flashes the indicator', (tester) async {
+      await open(tester);
+      await type(tester, 'ABC');
+      pending['ABC']!.complete({'ids': <String>[]});
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text(searching), findsNothing);
+      expect(find.text('Aucun code correspondant'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('typing more keeps matching results and drops stale answers',
+        (tester) async {
+      await open(tester);
+      await type(tester, 'ABC');
+      pending['ABC']!.complete({
+        'ids': ['ABCD0001', 'ABCE0002']
+      });
+      await tester.pump();
+      await tester.pump();
+      await type(tester, 'ABCD');
+      // While ABCD is in flight, only the still-matching result stays.
+      expect(find.text('ABCD0001'), findsOneWidget);
+      expect(find.text('ABCE0002'), findsNothing);
+      expect(find.text(searching), findsNothing);
+      await type(tester, 'ABCD0');
+      // The answer to ABCD arrives after a newer request: it is ignored.
+      pending['ABCD']!.complete({
+        'ids': ['ABCE0002']
+      });
+      await tester.pump();
+      expect(find.text('ABCE0002'), findsNothing);
+      pending['ABCD0']!.complete({
+        'ids': ['ABCD0001', 'ABCD0003']
+      });
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('ABCD0001'), findsOneWidget);
+      expect(find.text('ABCD0003'), findsOneWidget);
+      expect(find.text(searching), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    // "Vérifier" pressed on a partial code while suggestions are displayed.
+    group('verify with a partial code', () {
+      late List<Object?> checks;
+      PrizesRecord? received;
+      setUp(() {
+        checks = [];
+        received = null;
+        calls.prizeHandler = (parameters) async {
+          checks.add(parameters);
+          return {
+            'ids': ['ABCD0001', 'ABCE0002', 'ABCD0003'],
+            'cursor': '',
+            'hasMore': false
+          };
+        };
+      });
+      Future<void> openRouted(WidgetTester tester) async {
+        final previousUser = currentUser;
+        currentUser = _GainsUser();
+        addTearDown(() => currentUser = previousUser);
+        final router = GoRouter(routes: [
+          GoRoute(
+              path: '/', builder: (_, __) => const HomeCommercantPageWidget()),
+          GoRoute(
+              path: '/validate',
+              name: 'ValidationLotCommercantPage',
+              builder: (_, state) {
+                received = (state.extra as Map)['prize'] as PrizesRecord;
+                return const Scaffold(body: Text('Confirmation du lot'));
+              }),
+        ]);
+        addTearDown(router.dispose);
+        await pump(tester, MaterialApp.router(routerConfig: router));
+      }
+
+      Future<void> answer(
+          WidgetTester tester, String prefix, List<String> ids) async {
+        pending[prefix]!.complete({'ids': ids});
+        await tester.pump();
+        await tester.pump();
+      }
+
+      const severalHint =
+          'Plusieurs lots correspondent : touchez le bon code ci-dessous.';
+
+      testWidgets('a single complete match is verified directly',
+          (tester) async {
+        await openRouted(tester);
+        await type(tester, 'ABCD000');
+        await answer(tester, 'ABCD000', ['ABCD0001']);
+        await tester.tap(find.text('Vérifier'));
+        await tester.pumpAndSettle();
+        expect(find.text('Confirmation du lot'), findsOneWidget);
+        expect(received?.claimCode, 'ABCD0001');
+        expect(find.text('Code invalide'), findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      testWidgets(
+          'several matches ask to pick, then the picked code is verified',
+          (tester) async {
+        await openRouted(tester);
+        await type(tester, 'ABC');
+        await answer(tester, 'ABC', ['ABCD0001', 'ABCE0002']);
+        await tester.tap(find.text('Vérifier'));
+        await tester.pumpAndSettle();
+        expect(find.text(severalHint), findsOneWidget);
+        expect(find.text('ABCD0001'), findsOneWidget);
+        expect(find.text('ABCE0002'), findsOneWidget);
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(checks, isEmpty, reason: 'nothing is verified before a pick');
+        await tester.tap(find.text('ABCE0002'));
+        await tester.pump();
+        expect(find.text(severalHint), findsNothing);
+        await tester.tap(find.text('Vérifier'));
+        await tester.pumpAndSettle();
+        expect(find.text('Confirmation du lot'), findsOneWidget);
+        expect(received?.claimCode, 'ABCE0002');
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      testWidgets(
+          'a match not yet confirmed by the search is never auto-picked',
+          (tester) async {
+        await openRouted(tester);
+        await type(tester, 'ABC');
+        await answer(tester, 'ABC', ['ABCD0001', 'ABCE0002']);
+        // The ABCD search is still running: other ABCD lots may exist.
+        await type(tester, 'ABCD');
+        await tester.tap(find.text('Vérifier'));
+        await tester.pump();
+        expect(find.text('Touchez le code ci-dessous pour le vérifier.'),
+            findsOneWidget);
+        expect(checks, isEmpty);
+        expect(find.text('Confirmation du lot'), findsNothing);
+        await answer(tester, 'ABCD', ['ABCD0001']);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      testWidgets('editing the code hides the pick hint', (tester) async {
+        await openRouted(tester);
+        await type(tester, 'ABC');
+        await answer(tester, 'ABC', ['ABCD0001', 'ABCE0002']);
+        await tester.tap(find.text('Vérifier'));
+        await tester.pump();
+        expect(find.text(severalHint), findsOneWidget);
+        await type(tester, 'ABCE');
+        expect(find.text(severalHint), findsNothing);
+        await answer(tester, 'ABCE', ['ABCE0002']);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    });
+
+    testWidgets('the field explains the search', (tester) async {
+      await open(tester);
+      expect(find.text('Saisissez les premiers caractères du code gagnant…'),
+          findsOneWidget);
+      expect(find.text('Les lots correspondants apparaissent automatiquement.'),
+          findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('"no match" only appears once the search has finished',
+        (tester) async {
+      await open(tester);
+      await type(tester, 'ABC');
+      expect(find.text('Aucun code correspondant'), findsNothing);
+      pending['ABC']!.complete({'ids': <String>[]});
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Aucun code correspondant'), findsOneWidget);
+      // A new search hides the previous "no match" until it answers.
+      await type(tester, 'ABCD');
+      expect(find.text('Aucun code correspondant'), findsNothing);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text(searching), findsOneWidget);
+      expect(find.text('Aucun code correspondant'), findsNothing);
+      pending['ABCD']!.complete({'ids': <String>[]});
+      await tester.pump();
+      await tester.pump();
+      expect(find.text(searching), findsNothing);
+      expect(find.text('Aucun code correspondant'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('an error replaces the indicator by the unavailability message',
+        (tester) async {
+      await open(tester);
+      await type(tester, 'ABC');
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text(searching), findsOneWidget);
+      pending['ABC']!.completeError(
+          functions_platform.FirebaseFunctionsException(
+              code: 'not-found', message: 'missing'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text(searching), findsNothing);
+      expect(
+          find.text(
+              'Service de suggestions indisponible. Saisissez le code complet puis vérifiez-le.'),
+          findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  });
+
+  test('suggestion failures caused by the connection are reported as such', () {
+    expect(suggestionFailureMessage(TimeoutException('slow')),
+        startsWith('Pas de connexion'));
+    expect(
+        suggestionFailureMessage(functions_platform.FirebaseFunctionsException(
+            code: 'deadline-exceeded', message: '')),
+        startsWith('Pas de connexion'));
+    expect(
+        suggestionFailureMessage(functions_platform.FirebaseFunctionsException(
+            code: 'internal', message: '')),
+        startsWith('Service de suggestions indisponible'));
+    expect(suggestionFailureMessage(StateError('x')),
+        startsWith('Service de suggestions indisponible'));
+  });
+
+  // Shop QR: its token makes a scan free, and it must never leave the shop.
+  group('shop QR card', () {
+    final token = List.filled(64, 'c').join();
+    const plain = 'https://play.proxiplay.fr/j/shop-game';
+    GamesRecord shopGame({bool qrOnly = false}) =>
+        GamesRecord.getDocumentFromData({
+          'name': 'Lot boutique',
+          'enseigne_name': 'Boutique',
+          if (qrOnly) 'access_mode': 'qr_only',
+          'end_date': Timestamp.fromDate(DateTime(2030, 1, 1)),
+        }, ref('games/shop-game'));
+    String qrData(WidgetTester tester) =>
+        (tester.widget<QrImageView>(find.byType(QrImageView)).key!
+                as ValueKey<String>)
+            .value
+            .replaceFirst('shop-qr:', '');
+    Future<void> show(WidgetTester tester, GamesRecord game) async {
+      await pump(
+          tester,
+          Scaffold(
+              body: SingleChildScrollView(child: GameQrCodeCard(game: game))));
+      await tester.pump();
+      await tester.pump();
+    }
+
+    for (final qrOnly in [false, true]) {
+      testWidgets(
+          '${qrOnly ? 'QR-only' : 'public'} game: the QR carries the shop token, shared texts never do',
+          (tester) async {
+        final requested = <Object?>[];
+        calls.named['issueGameQrAccess'] = (parameters) async {
+          requested.add(parameters);
+          return {'token': token};
+        };
+        addTearDown(() => calls.named.remove('issueGameQrAccess'));
+        await show(tester, shopGame(qrOnly: qrOnly));
+        expect(requested, [
+          {'gameId': 'shop-game'}
+        ]);
+        expect(qrData(tester), '$plain?qr_token=$token');
+        // The link displayed and copied for sharing is the public one.
+        expect(find.text(plain), findsOneWidget);
+        expect(find.textContaining('qr_token'), findsNothing);
+        await tester.ensureVisible(find.text('Creer le post Facebook'));
+        await tester.tap(find.text('Creer le post Facebook'));
+        await tester.pump();
+        expect(find.textContaining('🔗 $plain'), findsOneWidget);
+        expect(find.textContaining(token), findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
+    testWidgets(
+        'public game: without a token the plain QR still opens the game',
+        (tester) async {
+      calls.named['issueGameQrAccess'] =
+          (_) async => throw StateError('service unavailable');
+      addTearDown(() => calls.named.remove('issueGameQrAccess'));
+      await show(tester, shopGame());
+      expect(qrData(tester), plain);
+      expect(find.textContaining('Impossible de charger le QR code'),
+          findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('QR-only game: no token means no QR to print', (tester) async {
+      calls.named['issueGameQrAccess'] =
+          (_) async => throw StateError('service unavailable');
+      addTearDown(() => calls.named.remove('issueGameQrAccess'));
+      await show(tester, shopGame(qrOnly: true));
+      expect(find.byType(QrImageView), findsNothing);
+      expect(find.textContaining('Impossible de charger le QR code'),
+          findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  });
+
+  group('page Parrainage du joueur', () {
+    Future<void> openReferrals(WidgetTester tester,
+        {double width = 390, double height = 800, double scale = 1}) async {
+      final previousUser = currentUser;
+      currentUser = _GainsUser();
+      addTearDown(() => currentUser = previousUser);
+      await pump(tester, const ParrainageJoueurPageWidget(),
+          width: width, height: height, scale: scale);
+    }
+
+    testWidgets(
+        'cause reproduite : la liste vide d’origine ne peut pas être mise en '
+        'page dans une zone défilante', (tester) async {
+      final errors = <FlutterErrorDetails>[];
+      final previous = FlutterError.onError;
+      FlutterError.onError = errors.add;
+      try {
+        await tester.pumpWidget(const MaterialApp(
+            home: Scaffold(
+                body: SingleChildScrollView(
+                    child: Column(children: [
+          ListEmptyComponentWidget(title: 'Vide', description: '…'),
+        ])))));
+      } finally {
+        FlutterError.onError = previous;
+      }
+      // The same cascade as on the device: infinite height constraint, then
+      // "RenderBox was not laid out" / NEEDS-PAINT up the tree.
+      expect(errors, isNotEmpty);
+      expect(
+          errors.map((e) => e.exceptionAsString()).join('\n'),
+          anyOf(contains('BoxConstraints forces an infinite height'),
+              contains('RenderBox was not laid out')));
+    });
+
+    for (final (width, scale) in [
+      (320.0, 1.0),
+      (360.0, 1.3),
+      (412.0, 1.0),
+      (412.0, 1.6),
+    ]) {
+      testWidgets(
+          'sans parrainage, ${width.toInt()} px texte x$scale : contenu visible, '
+          'sans erreur de mise en page', (tester) async {
+        await openReferrals(tester, width: width, height: 760, scale: scale);
+        expect(tester.takeException(), isNull);
+        expect(find.text('Parraine tes amis'), findsOneWidget);
+        expect(find.text('Inviter un ami'), findsOneWidget);
+        expect(find.text('Mes filleuls (0)'), findsOneWidget);
+        await tester.scrollUntilVisible(
+            find.byKey(const ValueKey('referrals-empty-pending')), 200,
+            scrollable: find.byType(Scrollable).first);
+        expect(find.byKey(const ValueKey('referrals-empty-accepted')),
+            findsOneWidget);
+        expect(find.text('Aucune invitation en attente'), findsOneWidget);
+        expect(find.byType(ListEmptyComponentWidget), findsNothing);
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets('avec des parrainages : filleuls et envois affichés',
+        (tester) async {
+      store.data['referrals/r1'] = {
+        'inviterUid': 'gains-player',
+        'status': 'accepted',
+        'rewardStatus': 'granted',
+        'acceptedAt': Timestamp.fromDate(DateTime(2026, 11, 2)),
+        'createdAt': Timestamp.fromDate(DateTime(2026, 11, 1)),
+      };
+      store.data['referrals/r2'] = {
+        'inviterUid': 'gains-player',
+        'status': 'pending',
+        'inviteCode': 'ABC123',
+        'createdAt': Timestamp.fromDate(DateTime(2026, 11, 5)),
+      };
+      await openReferrals(tester);
+      expect(find.text('Mes filleuls (1)'), findsOneWidget);
+      expect(find.text('Ami inscrit'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('Relancer'), 200,
+          scrollable: find.byType(Scrollable).first);
+      expect(find.text('Mes envois (1)'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'données indisponibles : message explicite, invitation possible',
+        (tester) async {
+      store.denied.add('referrals');
+      await openReferrals(tester);
+      expect(find.byKey(const ValueKey('referrals-error')), findsOneWidget);
+      expect(find.text('Réessayer'), findsOneWidget);
+      expect(find.text('Inviter un ami'), findsOneWidget);
+
+      store.denied.remove('referrals');
+      await tester.tap(find.text('Réessayer'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('referrals-error')), findsNothing);
+      expect(find.text('Mes filleuls (0)'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('merchant profile update', () {
+    EnseignesRecord validMerchant() {
+      final values = complete()..['phone_number'] = '0328000000';
+      return merchant(values);
+    }
+
+    Future<void> openEditor(WidgetTester tester, EnseignesRecord record) async {
+      await pump(tester, _UpdateMerchantHost(merchant: record), height: 900);
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('Mettre à jour'),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+    }
+
+    testWidgets('saves once, returns to its parent and keeps the confirmation',
+        (tester) async {
+      final pendingWrite = Completer<void>();
+      store.updateHandler = (_, __) => pendingWrite.future;
+      await openEditor(tester, validMerchant());
+
+      await tester.tap(find.text('Mettre à jour'));
+      await tester.pump();
+      expect(find.text('Enregistrement...'), findsOneWidget);
+      await tester.tap(find.text('Enregistrement...'));
+      await tester.pump();
+      expect(store.updates, hasLength(1));
+
+      pendingWrite.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('parent refreshed'), findsOneWidget);
+      expect(find.text('Vos informations ont bien été mises à jour.'),
+          findsOneWidget);
+    });
+
+    testWidgets('keeps the form open and its values when saving fails',
+        (tester) async {
+      store.updateHandler =
+          (_, __) async => throw StateError('Firestore unavailable');
+      await openEditor(tester, validMerchant());
+      final nameBefore = tester
+          .widgetList<TextFormField>(find.byType(TextFormField))
+          .first
+          .controller!
+          .text;
+
+      await tester.tap(find.text('Mettre à jour'));
+      await tester.pumpAndSettle();
+      expect(find.byType(UpdateEnseigneCommercantPageWidget), findsOneWidget);
+      expect(
+          find.text('Impossible de mettre à jour vos informations. Réessayez.'),
+          findsOneWidget);
+      expect(
+        tester
+            .widgetList<TextFormField>(find.byType(TextFormField))
+            .first
+            .controller!
+            .text,
+        nameBefore,
+      );
+      expect(store.updates, hasLength(1));
+    });
+
+    testWidgets('does not submit or leave the page when validation fails',
+        (tester) async {
+      final invalid = complete()..['name'] = '';
+      await openEditor(tester, merchant(invalid));
+
+      await tester.tap(find.text('Mettre à jour'));
+      await tester.pump();
+      expect(find.byType(UpdateEnseigneCommercantPageWidget), findsOneWidget);
+      expect(store.updates, isEmpty);
+      expect(find.text('Nom du point de vente requis.'), findsOneWidget);
+    });
+
+    dynamic savedPhone() =>
+        store.updates.single[platform.FieldPath(const ['phone_number'])];
+
+    Finder phoneField() =>
+        find.widgetWithText(TextFormField, 'Numéro de téléphone');
+
+    Future<void> typePhone(WidgetTester tester, String value) async {
+      await tester.scrollUntilVisible(phoneField(), -300,
+          scrollable: find.byType(Scrollable).first);
+      await tester.enterText(phoneField(), value);
+      await tester.scrollUntilVisible(find.text('Mettre à jour'), 300,
+          scrollable: find.byType(Scrollable).first);
+    }
+
+    testWidgets('accepts the spaced number of the Android capture and saves it',
+        (tester) async {
+      // The stored value as shown on the device: "06 46 30 79 86".
+      await openEditor(
+          tester, merchant(complete()..['phone_number'] = '06 46 30 79 86'));
+
+      await tester.tap(find.text('Mettre à jour'));
+      await tester.pumpAndSettle();
+      expect(find.text('Invalid text'), findsNothing);
+      expect(savedPhone(), '06 46 30 79 86');
+      expect(find.text('parent refreshed'), findsOneWidget);
+      expect(find.text('Vos informations ont bien été mises à jour.'),
+          findsOneWidget);
+    });
+
+    testWidgets('normalises +33 and unspaced input before saving',
+        (tester) async {
+      await openEditor(tester, validMerchant());
+      await typePhone(tester, '+33 6 46 30 79 86');
+      expect(tester.widget<TextFormField>(phoneField()).controller!.text,
+          '+33 6 46 30 79 86',
+          reason: 'shown as typed');
+
+      await tester.tap(find.text('Mettre à jour'));
+      await tester.pumpAndSettle();
+      expect(savedPhone(), '06 46 30 79 86');
+      expect(find.text('parent refreshed'), findsOneWidget);
+    });
+
+    testWidgets('rejects an invalid number in French without saving',
+        (tester) async {
+      await openEditor(tester, validMerchant());
+      await typePhone(tester, '06 46 30');
+
+      await tester.tap(find.text('Mettre à jour'));
+      await tester.pumpAndSettle();
+      expect(store.updates, isEmpty);
+      expect(find.byType(UpdateEnseigneCommercantPageWidget), findsOneWidget);
+      await tester.scrollUntilVisible(find.text(kPhoneInvalidMessage), -300,
+          scrollable: find.byType(Scrollable).first);
+      expect(find.text(kPhoneInvalidMessage), findsOneWidget);
+    });
+
+    testWidgets('letters cannot be typed in the phone field', (tester) async {
+      await openEditor(tester, validMerchant());
+      await typePhone(tester, '06a46b30');
+      expect(tester.widget<TextFormField>(phoneField()).controller!.text,
+          '064630');
+    });
+
+    testWidgets('stays open with an explicit error when Firestore refuses',
+        (tester) async {
+      store.updateHandler = (_, __) async => throw FirebaseException(
+          plugin: 'cloud_firestore', code: 'permission-denied');
+      await openEditor(tester, validMerchant());
+      await typePhone(tester, '06 46 30 79 86');
+
+      await tester.tap(find.text('Mettre à jour'));
+      await tester.pumpAndSettle();
+      expect(find.byType(UpdateEnseigneCommercantPageWidget), findsOneWidget);
+      expect(find.text('parent refreshed'), findsNothing);
+      expect(
+          find.text(
+              'Vous n’avez pas l’autorisation de modifier cet établissement.'),
+          findsOneWidget);
+      expect(tester.widget<TextFormField>(phoneField()).controller!.text,
+          '06 46 30 79 86');
+      expect(find.text('Mettre à jour'), findsOneWidget,
+          reason: 'button enabled again for a retry');
+    });
+
+    testWidgets('an unconfirmed write times out and keeps the page open',
+        (tester) async {
+      store.updateHandler = (_, __) => Completer<void>().future;
+      await openEditor(tester, validMerchant());
+
+      await tester.tap(find.text('Mettre à jour'));
+      await tester.pump();
+      expect(find.text('Enregistrement...'), findsOneWidget);
+      await tester.pump(kMerchantUpdateTimeout + const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.byType(UpdateEnseigneCommercantPageWidget), findsOneWidget);
+      expect(find.text('parent refreshed'), findsNothing);
+      expect(find.textContaining('ne sont pas confirmées'), findsOneWidget);
+      expect(find.text('Mettre à jour'), findsOneWidget);
+    });
   });
 }

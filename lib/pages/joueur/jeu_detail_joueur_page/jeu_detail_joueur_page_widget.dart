@@ -6,6 +6,7 @@ import 'dart:async';
 
 import '/auth/firebase_auth/auth_util.dart';
 import '/backend/backend.dart';
+import '/utils/play_balance.dart';
 import '/backend/custom_cloud_functions/custom_cloud_function_response_manager.dart';
 import '/backend/schema/enums/enums.dart';
 import '/components/custom_nav_bar_joueur_widget.dart';
@@ -16,10 +17,13 @@ import '/utils/create_account_to_play_dialog.dart';
 import '/utils/game_launch_coordinator.dart';
 import '/utils/minor_restricted_game_access.dart';
 import '/utils/main_prize_ticket_presentation.dart';
+import '/utils/main_prize_presentation.dart';
 import '/utils/share_links.dart';
+import '/utils/game_daily_play.dart';
 import '/utils/qr_game_presentation.dart';
 import '/utils/game_view_tracker.dart';
 import '/utils/winner_identity.dart';
+import '/utils/main_prize_draw_presentation.dart';
 import '/widgets/proxiplay_network_image.dart';
 import '/flutter_flow/custom_functions.dart' as functions;
 import '/index.dart';
@@ -67,6 +71,8 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
   final _rulesCardKey = GlobalKey();
   bool _hasTrackedView = false;
   bool _isLaunchingGame = false;
+  GamesRecord? _liveGameDoc;
+  StreamSubscription<GamesRecord>? _liveGameSubscription;
   final GameLaunchCoordinator _launchCoordinator =
       GameLaunchCoordinator(screenName: 'JeuDetailJoueurPage');
 
@@ -82,6 +88,8 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
     final id =
         '${DateTime.now().microsecondsSinceEpoch}_${widget.gameDoc?.reference.id ?? 'unknown'}';
     _currentAttemptId = id;
+    // QR-only plays: no classic play, so no shop QR invitation.
+    _isClassicPlayAfterPlay = false;
     return id;
   }
 
@@ -115,13 +123,18 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
     if (animationId.trim().isNotEmpty) {
       return false;
     }
-    return getSafeRemainingPart(
-              user,
-              triggerRepair: true,
-              source: 'jeu_detail_joueur',
-            ) <=
-            0 &&
-        !_hasUnlimitedAccess(user, now);
+    // Balance only: the free shop QR play is offered on top of it, see
+    // offersShopPlay (QR-only games have their own button). Daily plays
+    // then kept bonus plays (1.1.4), as the server consumes them.
+    return hasNoPlayableParts(
+      dailyRemaining: getSafeRemainingPart(
+        user,
+        triggerRepair: true,
+        source: 'jeu_detail_joueur',
+      ),
+      bonusPart: user?.bonusPart ?? 0,
+      unlimitedAccess: _hasUnlimitedAccess(user, now),
+    );
   }
 
   void _setLaunchingGame(bool value) {
@@ -131,6 +144,64 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
     safeSetState(() {
       _isLaunchingGame = value;
     });
+  }
+
+  /// Set when a public-game classic play is launched. The result screen uses
+  /// this only to avoid displaying the invitation after a QR play.
+  bool _isClassicPlayAfterPlay = false;
+
+  /// Which play the public game button offers, from the player's tickets.
+  ({bool shopPlay, bool classicPlayedToday, bool shopPlayAvailable}) _dailyPlay(
+    AsyncSnapshot<QuerySnapshot> ticketSnapshot,
+    DateTime? lastPlay,
+  ) {
+    final now = DateTime.now();
+    final state = dailyPlayState(
+      ticketIds: ticketSnapshot.data?.docs.map((doc) => doc.id) ??
+          const <String>[],
+      lastPlay: lastPlay,
+      now: now,
+    );
+    return (
+      shopPlay: offersShopPlay(
+        gameId: widget.gameDoc?.reference.id ?? '',
+        state: state,
+        now: now,
+      ),
+      classicPlayedToday: state.classicPlayedToday,
+      // Known only once the tickets are loaded.
+      shopPlayAvailable: ticketSnapshot.hasData &&
+          !state.shopPlayedToday &&
+          !shopPlayUsedToday(widget.gameDoc?.reference.id ?? '', now),
+    );
+  }
+
+  /// A shop play whose answer was lost keeps its attempt id, so the server
+  /// replays it instead of playing (and debiting) again.
+  String _dailyPlayAttemptId(bool shopPlay) {
+    final gameId = widget.gameDoc?.reference.id ?? 'unknown';
+    final id = shopPlay
+        ? shopPlayAttemptId(gameId, () => _createAttemptId(gameId))
+        : _createAttemptId(gameId);
+    _currentAttemptId = id;
+    return id;
+  }
+
+  void _settleDailyPlay(
+    bool shopPlay,
+    ParticipateInGameTransactionCloudFunctionCallResponse response,
+  ) {
+    if (!shopPlay) {
+      return;
+    }
+    final body = response.jsonBody;
+    settleShopPlayAttempt(
+      widget.gameDoc?.reference.id ?? 'unknown',
+      succeeded: response.succeeded == true,
+      errorCode: response.errorCode,
+      now: DateTime.now(),
+      shopPlayDone: body is Map && body['shopPlay'] == true,
+    );
   }
 
   String _createAttemptId(String gameId) {
@@ -269,6 +340,7 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
         jsonBody: result.data,
       );
     } on FirebaseFunctionsException catch (error) {
+      forgetRefusedShopQr(widget.gameDoc?.reference.id ?? '', error.details);
       return ParticipateInGameTransactionCloudFunctionCallResponse(
         data: createResultParticipationGameStruct(
           message: error.message ?? 'Erreur (${error.code})',
@@ -834,6 +906,10 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                 source: widget.source,
                 attemptId: attemptId,
                 alreadyParticipatedToday: outcome.alreadyParticipatedToday,
+                isClassicPlay: _isClassicPlayAfterPlay &&
+                    !outcome.alreadyParticipatedToday &&
+                    !(response.jsonBody is Map &&
+                        (response.jsonBody as Map)['shopPlay'] == true),
                 onGameScreenMounted: () {
                   if (!mountedBy.isCompleted) {
                     mountedBy.complete();
@@ -1011,10 +1087,21 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _trackViewOnce();
     });
+    final gameRef = widget.gameDoc?.reference;
+    if (gameRef != null) {
+      _liveGameSubscription = GamesRecord.getDocument(gameRef).listen(
+        (game) {
+          if (mounted) setState(() => _liveGameDoc = game);
+        },
+        // Keep the navigation snapshot if the live read fails.
+        onError: (_) {},
+      );
+    }
   }
 
   @override
   void dispose() {
+    _liveGameSubscription?.cancel();
     _model.dispose();
 
     super.dispose();
@@ -1071,8 +1158,9 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
         final hasPlayedBefore = lastPlay != null && !hasPlayedToday;
         final noRemainingParts = _hasNoRemainingParts(currentUserDocument, now);
 
-        final endDate = widget.gameDoc?.endDate;
-        final gameDoc = widget.gameDoc!;
+        // Live copy so the draw result appears as soon as the backend writes it.
+        final gameDoc = _liveGameDoc ?? widget.gameDoc!;
+        final endDate = gameDoc.endDate;
         final effectiveEnseigneDoc = widget.enseigneDoc ??
             (gameDoc.enseigneId != null
                 ? EnseignesRecord.getDocumentFromData(
@@ -1090,30 +1178,32 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                 : gameDoc.enseigneName.trim();
         final hasWinnerAnnouncement = endDate != null &&
             getCurrentTimestamp.isAfter(endDate) &&
-            gameDoc.hasWinner &&
-            (gameDoc.mainPrizeWinner != null);
+            (gameDoc.hasWinner || gameDoc.mainPrizeWinner != null);
         // `hasMainPrize` is the sole source of truth for a draw ticket.
         // Do not infer it from prize value or instant-win fields.  A missing
         // legacy field is conservatively hidden until backend backfill.
         final hasMainPrizeFlag = shouldShowMainPrizeTicket(
           hasMainPrize: gameDoc.hasHasMainPrize() ? gameDoc.hasMainPrize : null,
         );
-        final prizeValue = gameDoc.prizeValue;
+        final drawStatusMessage = mainPrizeDrawStatusMessage(
+          ended: endDate != null && now.isAfter(endDate),
+          hasMainPrize: hasMainPrizeFlag,
+          hasWinner: hasWinnerAnnouncement,
+          drawStatus: gameDoc.snapshotData['draw_status'],
+        );
         final qrGamePresentation = resolveQrGamePresentation(
           description: gameDoc.description,
-          mainPrizeDescription:
-              gameDoc.snapshotData['main_prize_description'],
+          mainPrizeDescription: gameDoc.snapshotData['main_prize_description'],
           mainPrizeTitle: gameDoc.snapshotData['main_prize_title'],
           isQrOnly: gameDoc.accessMode == AccessMode.qr_only,
         );
-        final mainPrizeDescription = qrGamePresentation.mainPrizeDescription;
         final gameDescription = qrGamePresentation.gameDescription;
-        // Regle produit :
-        // Le lot principal doit etre monetaire.
-        // On affiche uniquement si hasMainPrize == true ET prizeValue > 0
-        final shouldShowMainPrize = hasMainPrizeFlag &&
-            prizeValue > 0 &&
-            mainPrizeDescription.isNotEmpty;
+        final mainPrize = mainPrizeFromGameData(
+          data: gameDoc.snapshotData,
+          hasMainPrize: hasMainPrizeFlag,
+          prizeValue: gameDoc.prizeValue,
+        );
+        final shouldShowMainPrize = mainPrize.hasContent;
         final shouldShowAllPrizesAttributedAnnouncement = endDate != null &&
             getCurrentTimestamp.isAfter(endDate) &&
             !shouldShowMainPrize &&
@@ -1179,14 +1269,7 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
           color: const Color(0xFF374151),
           height: 1.35,
         );
-        Widget buildMainPrizeWidget(
-          String description, {
-          bool showDescription = true,
-        }) {
-          if (!showDescription) {
-            return const SizedBox.shrink();
-          }
-
+        Widget buildMainPrizeWidget(MainPrizePresentation prize) {
           return Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1208,11 +1291,14 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 6.0),
-                    Text(
-                      description,
-                      style: detailBodyStyle,
-                    ),
+                    if (prize.title.isNotEmpty) ...[
+                      const SizedBox(height: 6.0),
+                      Text(prize.title, style: detailBodyStyle),
+                    ],
+                    if (prize.hasDistinctDescription) ...[
+                      const SizedBox(height: 4.0),
+                      Text(prize.description, style: detailBodyStyle),
+                    ],
                   ],
                 ),
               ),
@@ -1730,6 +1816,10 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                                             ?.docs
                                                                             .length ??
                                                                         0;
+                                                                    final daily = _dailyPlay(
+                                                                      ticketSnapshot,
+                                                                      lastPlay,
+                                                                    );
                                                                     return Visibility(
                                                                       visible: widget
                                                                               .gameDoc!
@@ -1743,9 +1833,9 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                                           gameEnded:
                                                                               widget.gameDoc!.endDate! < getCurrentTimestamp,
                                                                           noRemainingParts:
-                                                                              noRemainingParts,
+                                                                              noRemainingParts && !daily.shopPlay,
                                                                           hasPlayedToday:
-                                                                              hasPlayedToday,
+                                                                              daily.classicPlayedToday && !daily.shopPlay,
                                                                           isLaunchingGame:
                                                                               _isLaunchingGame,
                                                                         )
@@ -1764,13 +1854,12 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                                                 debugPrint(
                                                                                   '[GAME_FLOW_DEBUG] participate_start screen=JeuDetailJoueurPage gameId=${widget.gameDoc?.reference.id ?? 'unknown'} source=${widget.source ?? 'unknown'}',
                                                                                 );
+                                                                                final shopPlay = daily.shopPlay;
+                                                                                final attemptId = _dailyPlayAttemptId(shopPlay);
+                                                                                _isClassicPlayAfterPlay = !shopPlay;
                                                                                 await _launchGame(
-                                                                                  attemptId: _newAttemptId(),
+                                                                                  attemptId: attemptId,
                                                                                   participate: () async {
-                                                                                    final attemptId = _currentAttemptId ??
-                                                                                        _createAttemptId(
-                                                                                          widget.gameDoc?.reference.id ?? 'unknown',
-                                                                                        );
                                                                                     final lastPlay = _coerceDateTime(
                                                                                       jeuDetailJoueurPageParticipantsDetailsRecord?.lastPlay,
                                                                                     );
@@ -1785,17 +1874,21 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                                                       gameId: widget.gameDoc?.reference.id ?? 'unknown',
                                                                                       lastPlay: lastPlay,
                                                                                       hasPlayedToday: hasPlayedTodayNow,
-                                                                                      detail: 'source=${widget.source ?? 'unknown'} fromQr=${widget.fromQr}',
+                                                                                      detail: 'source=${widget.source ?? 'unknown'} fromQr=${widget.fromQr} shopPlay=$shopPlay',
                                                                                     );
                                                                                     _model.cloudFunction3sn = await _callParticipateInGameTransaction(
                                                                                       attemptId: attemptId,
                                                                                       payload: {
                                                                                         "gameRef": widget.gameDoc!.reference.id,
                                                                                         "from_qr": widget.fromQr,
-                                                                                        "qr_token": gameQrToken(widget.gameDoc!.reference.id),
+                                                                                        ...dailyPlayPayloadFields(
+                                                                                          widget.gameDoc!.reference.id,
+                                                                                          shopPlay: shopPlay,
+                                                                                        ),
                                                                                         "attemptId": attemptId,
                                                                                       },
                                                                                     );
+                                                                                    _settleDailyPlay(shopPlay, _model.cloudFunction3sn!);
                                                                                     return _model.cloudFunction3sn!;
                                                                                   },
                                                                                 );
@@ -1807,18 +1900,24 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                                             currentUserDocument,
                                                                             getCurrentTimestamp,
                                                                           );
-                                                                          if (noRemainingPartsLive) {
+                                                                          if (daily.shopPlay &&
+                                                                              widget.gameDoc!.endDate! >= getCurrentTimestamp) {
+                                                                            return _isLaunchingGame
+                                                                                ? 'Chargement du jeu\u2026'
+                                                                                : shopPlayButtonLabel;
+                                                                          } else if (noRemainingPartsLive &&
+                                                                              !daily.classicPlayedToday) {
                                                                             return 'Vous n\'avez plus de parties';
                                                                           } else if (widget.gameDoc!.endDate! <
                                                                               getCurrentTimestamp) {
                                                                             return 'Le jeu est termin\u00E9';
                                                                           } else if (hasMainPrizeFlag &&
-                                                                              hasPlayedToday &&
+                                                                              daily.classicPlayedToday &&
                                                                               ticketCount > 0) {
                                                                             return mainPrizeTicketLabel(
                                                                               ticketCount,
                                                                             );
-                                                                          } else if (hasPlayedToday) {
+                                                                          } else if (daily.classicPlayedToday) {
                                                                             return 'Vous avez d\u00E9j\u00E0 jou\u00E9';
                                                                           } else if (hasPlayedBefore) {
                                                                             return 'Rejouer';
@@ -1927,6 +2026,10 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                                       final ticketCount =
                                                                           ticketSnapshot.data?.docs.length ??
                                                                               0;
+                                                                      final daily = _dailyPlay(
+                                                                        ticketSnapshot,
+                                                                        lastPlay,
+                                                                      );
                                                                       return FFButtonWidget(
                                                                         showLoadingIndicator:
                                                                             false,
@@ -1934,9 +2037,9 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                                           gameEnded:
                                                                               widget.gameDoc!.endDate! < getCurrentTimestamp,
                                                                           noRemainingParts:
-                                                                              noRemainingPartsLive,
+                                                                              noRemainingPartsLive && !daily.shopPlay,
                                                                           hasPlayedToday:
-                                                                              hasPlayedToday,
+                                                                              daily.classicPlayedToday && !daily.shopPlay,
                                                                           isLaunchingGame:
                                                                               _isLaunchingGame,
                                                                         )
@@ -1952,13 +2055,12 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                                                 debugPrint(
                                                                                   '[GAME_FLOW_DEBUG] participate_start screen=JeuDetailJoueurPage gameId=${widget.gameDoc?.reference.id ?? 'unknown'} source=${widget.source ?? 'unknown'}',
                                                                                 );
+                                                                                final shopPlay = daily.shopPlay;
+                                                                                final attemptId = _dailyPlayAttemptId(shopPlay);
+                                                                                _isClassicPlayAfterPlay = !shopPlay;
                                                                                 await _launchGame(
-                                                                                  attemptId: _newAttemptId(),
+                                                                                  attemptId: attemptId,
                                                                                   participate: () async {
-                                                                                    final attemptId = _currentAttemptId ??
-                                                                                        _createAttemptId(
-                                                                                          widget.gameDoc?.reference.id ?? 'unknown',
-                                                                                        );
                                                                                     final lastPlay = _coerceDateTime(
                                                                                       jeuDetailJoueurPageParticipantsDetailsRecord?.lastPlay,
                                                                                     );
@@ -1973,35 +2075,45 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                                                       gameId: widget.gameDoc?.reference.id ?? 'unknown',
                                                                                       lastPlay: lastPlay,
                                                                                       hasPlayedToday: hasPlayedTodayNow,
-                                                                                      detail: 'source=${widget.source ?? 'unknown'} fromQr=${widget.fromQr}',
+                                                                                      detail: 'source=${widget.source ?? 'unknown'} fromQr=${widget.fromQr} shopPlay=$shopPlay',
                                                                                     );
                                                                                     _model.cloudFunction3sn2 = await _callParticipateInGameTransaction(
                                                                                       attemptId: attemptId,
                                                                                       payload: {
                                                                                         "gameRef": widget.gameDoc!.reference.id,
                                                                                         "from_qr": widget.fromQr,
-                                                                                        "qr_token": gameQrToken(widget.gameDoc!.reference.id),
+                                                                                        ...dailyPlayPayloadFields(
+                                                                                          widget.gameDoc!.reference.id,
+                                                                                          shopPlay: shopPlay,
+                                                                                        ),
                                                                                         "attemptId": attemptId,
                                                                                       },
                                                                                     );
+                                                                                    _settleDailyPlay(shopPlay, _model.cloudFunction3sn2!);
                                                                                     return _model.cloudFunction3sn2!;
                                                                                   },
                                                                                 );
                                                                               },
                                                                         text:
                                                                             () {
-                                                                          if (noRemainingPartsLive) {
+                                                                          if (daily.shopPlay &&
+                                                                              widget.gameDoc!.endDate! >= getCurrentTimestamp) {
+                                                                            return _isLaunchingGame
+                                                                                ? 'Chargement du jeu\u2026'
+                                                                                : shopPlayButtonLabel;
+                                                                          } else if (noRemainingPartsLive &&
+                                                                              !daily.classicPlayedToday) {
                                                                             return 'Vous n\'avez plus de parties';
                                                                           } else if (widget.gameDoc!.endDate! <
                                                                               getCurrentTimestamp) {
                                                                             return 'Le jeu est termin\u00E9';
                                                                           } else if (hasMainPrizeFlag &&
-                                                                              hasPlayedToday &&
+                                                                              daily.classicPlayedToday &&
                                                                               ticketCount > 0) {
                                                                             return mainPrizeTicketLabel(
                                                                               ticketCount,
                                                                             );
-                                                                          } else if (hasPlayedToday) {
+                                                                          } else if (daily.classicPlayedToday) {
                                                                             return 'Vous avez d\u00E9j\u00E0 jou\u00E9';
                                                                           } else if (hasPlayedBefore) {
                                                                             return 'Rejouer';
@@ -2207,6 +2319,15 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                           ),
                                           const SizedBox(height: 24.0),
                                           // Winner Announcement Section
+                                          if (drawStatusMessage != null)
+                                            Padding(
+                                              padding: const EdgeInsets.only(bottom: 24.0),
+                                              child: Text(
+                                                drawStatusMessage,
+                                                textAlign: TextAlign.center,
+                                                style: FlutterFlowTheme.of(context).titleMedium,
+                                              ),
+                                            ),
                                           if (hasWinnerAnnouncement)
                                             Container(
                                               width: double.infinity,
@@ -2248,16 +2369,16 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                     FutureBuilder<UsersRecord?>(
                                                   future:
                                                       fetchWinnerUserIfNeeded(
-                                                    gameData: widget
-                                                        .gameDoc!.snapshotData,
-                                                    winnerRef: widget.gameDoc!
-                                                        .mainPrizeWinner,
+                                                    gameData:
+                                                        gameDoc.snapshotData,
+                                                    winnerRef:
+                                                        gameDoc.mainPrizeWinner,
                                                   ),
                                                   builder: (context, snapshot) {
                                                     final winnerMessage =
                                                         buildWinnerCongratulationsFromSources(
-                                                      gameData: widget.gameDoc!
-                                                          .snapshotData,
+                                                      gameData:
+                                                          gameDoc.snapshotData,
                                                       user: snapshot.data,
                                                       fallback:
                                                           'F\u00E9licitations !',
@@ -3178,7 +3299,8 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                       },
                                                     ),
                                                     if (shouldShowMainPrize)
-                                                      _buildYourTicketsCard(detailBodyStyle),
+                                                      _buildYourTicketsCard(
+                                                          detailBodyStyle),
                                                     if (hasSecondaryPrizeContent ||
                                                         shouldShowMainPrize)
                                                       Container(
@@ -3195,7 +3317,7 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                           border: Border.all(
                                                             color: const Color(
                                                                 0xFFE7EAF3),
-                                                                        ),
+                                                          ),
                                                           boxShadow: [
                                                             BoxShadow(
                                                               blurRadius: 18.0,
@@ -3229,7 +3351,7 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                                     height:
                                                                         14.0),
                                                                 buildMainPrizeWidget(
-                                                                  mainPrizeDescription,
+                                                                  mainPrize,
                                                                 ),
                                                               ],
                                                               if (hasSecondaryPrizeContent) ...[
@@ -3370,8 +3492,11 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                           const SizedBox(
                                                               height: 8.0),
                                                           GamePrizeDeadlineRule(
-                                                            deadline: widget.gameDoc?.prizeUsageDeadline,
-                                                            style: detailBodyStyle,
+                                                            deadline: widget
+                                                                .gameDoc
+                                                                ?.prizeUsageDeadline,
+                                                            style:
+                                                                detailBodyStyle,
                                                           ),
                                                           if (hasSecondaryPrizeContent)
                                                             Row(
@@ -3463,7 +3588,8 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                       ),
                                                     ),
                                                     if (shouldShowMainPrize)
-                                                      _buildYourTicketsCard(detailBodyStyle),
+                                                      _buildYourTicketsCard(
+                                                          detailBodyStyle),
                                                     if (hasSecondaryPrizeContent ||
                                                         shouldShowMainPrize)
                                                       Container(
@@ -3480,7 +3606,7 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                           border: Border.all(
                                                             color: const Color(
                                                                 0xFFE7EAF3),
-                                                                        ),
+                                                          ),
                                                           boxShadow: [
                                                             BoxShadow(
                                                               blurRadius: 18.0,
@@ -3514,7 +3640,7 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                                     height:
                                                                         14.0),
                                                                 buildMainPrizeWidget(
-                                                                  mainPrizeDescription,
+                                                                  mainPrize,
                                                                 ),
                                                               ],
                                                               if (hasSecondaryPrizeContent) ...[
@@ -3655,8 +3781,11 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                           const SizedBox(
                                                               height: 8.0),
                                                           GamePrizeDeadlineRule(
-                                                            deadline: widget.gameDoc?.prizeUsageDeadline,
-                                                            style: detailBodyStyle,
+                                                            deadline: widget
+                                                                .gameDoc
+                                                                ?.prizeUsageDeadline,
+                                                            style:
+                                                                detailBodyStyle,
                                                           ),
                                                           if (hasSecondaryPrizeContent)
                                                             Row(

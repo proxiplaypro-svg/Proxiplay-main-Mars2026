@@ -27,6 +27,7 @@ import 'flutter_flow/internationalization.dart';
 import 'flutter_flow/permissions_util.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'utils/perf_trace.dart';
+import 'utils/referral_link_logic.dart';
 import 'utils/share_links.dart';
 import 'widgets/startup_config_flow.dart';
 
@@ -227,7 +228,13 @@ class MyAppState extends State<MyApp> {
       _appStateNotifier.refreshRouting();
     });
     if (!FirebaseEnvironment.isLocalEmulatorMode) {
-      _fcmTokenSub = fcmTokenUserStream.listen((_) {});
+      // A detach left incomplete by a previous sign-out is finished first:
+      // no token is registered before it.
+      unawaited(retryPendingFcmDetachOnStart().whenComplete(() {
+        if (mounted) {
+          _fcmTokenSub = fcmTokenUserStream.listen((_) {});
+        }
+      }));
     } else {
       debugPrint('[LOCAL_FIREBASE_EMULATORS] FCM disabled');
     }
@@ -365,8 +372,8 @@ class MyAppState extends State<MyApp> {
       _lastReferralLocation = location;
     }
     final uri = Uri.tryParse(location);
-    final referralCode = extractReferralCodeFromUri(uri);
-    if (referralCode == null || referralCode.isEmpty) {
+    final referralCode = referralCodeFromLink(extractReferralCodeFromUri(uri));
+    if (referralCode == null) {
       return;
     }
     if (FFAppState().pendingReferralCode == referralCode) {
@@ -505,6 +512,8 @@ class MyAppState extends State<MyApp> {
       ),
       themeMode: _themeMode,
       builder: (context, child) {
+        // The opening interstitial lives on the player Home only (see
+        // HomeJoueurPageWidget), never over other screens.
         final app = AppUpdateGate(
           navigatorKey: _router.routerDelegate.navigatorKey,
           child: child ?? const SizedBox.shrink(),

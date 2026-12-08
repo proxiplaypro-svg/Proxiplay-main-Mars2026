@@ -65,7 +65,19 @@ export interface ShareStateRecord {
   currentBannerKind: string | null;
   currentBannerTitle: string | null;
   currentBannerMessage: string | null;
+  // Last "all games until midnight" bonus granted, shown once in the app
+  // while it lasts; the seen referral is kept server-side (all devices).
+  referralBonusNotice?: ReferralBonusNotice | null;
+  referralBonusNoticeSeenId?: string | null;
+  // Last referral game ticket granted (referral_reward_queue.js), shown once.
+  referralTicketNotice?: { referralId: string; gameId: string } | null;
+  referralTicketNoticeSeenId?: string | null;
   updatedAt?: admin.firestore.FieldValue | admin.firestore.Timestamp | null;
+}
+
+export interface ReferralBonusNotice {
+  referralId: string;
+  expiresAt: admin.firestore.Timestamp;
 }
 
 export interface RewardEventRecord {
@@ -89,11 +101,23 @@ export interface AdminStatsRecord {
 
 export interface GetSharePromoStateResponse {
   showBanner: boolean;
+  // True while a referral game runs: a referral then gives the inviter a
+  // draw ticket instead of the "all games until midnight" access.
+  referralGameActive: boolean;
   kind: string | null;
   title: string | null;
   message: string | null;
   ctaText: string | null;
   action: string | null;
+  // A granted bonus not yet presented to the player and still active.
+  referralBonusNotice: { referralId: string; expiresAtMs: number } | null;
+  // A referral game ticket not yet presented, its game not drawn yet.
+  referralTicketNotice: {
+    referralId: string;
+    gameId: string;
+    gameTitle: string;
+    ticketCount: number;
+  } | null;
   campaign: {
     id: string;
     rewardType: string;
@@ -113,6 +137,7 @@ export interface CreateReferralResponse {
   inviteCode: string;
   shareMessage: string;
   shareLink: string;
+  referralGameActive: boolean;
 }
 
 export interface RegisterReferralAcceptanceInput {

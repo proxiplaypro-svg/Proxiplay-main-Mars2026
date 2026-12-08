@@ -66,7 +66,8 @@ export const defaultShareState: ShareStateRecord = {
   rewardAvailable: false,
   lastReferralAt: null,
   lastRewardAt: null,
-  remainingEligibleRewards: 0,
+  // Legacy numeric field: -1 means unlimited; it is not an eligibility gate.
+  remainingEligibleRewards: -1,
   currentBannerKind: null,
   currentBannerTitle: null,
   currentBannerMessage: null,
@@ -325,10 +326,7 @@ export async function recomputeShareState(
         ? null
         : ((lastRewardSnap.docs[0].get('createdAt') as
             admin.firestore.Timestamp | null) ?? null),
-    remainingEligibleRewards: Math.max(
-      0,
-      config.maxRewardsPerUser - grantedCount,
-    ),
+    remainingEligibleRewards: -1,
     currentBannerKind: availableCount > 0
         ? 'rewardAvailable'
         : pendingCount > 0
@@ -441,12 +439,15 @@ export async function applyRewardToUser(
   uid: string,
   rewardType: string,
   rewardValue: number,
+  accessUntil?: admin.firestore.Timestamp,
+  referralAccessUntil?: admin.firestore.Timestamp,
 ): Promise<void> {
   if (isAllGamesUntilMidnightReward(rewardType)) {
     transaction.set(
       refs.user(uid),
       {
-        allGamesAccessUntil: getNextMidnightTimestamp(),
+        allGamesAccessUntil: accessUntil ?? getNextMidnightTimestamp(),
+        ...(referralAccessUntil ? {referralBonusExpiresAt: referralAccessUntil} : {}),
         updated_time: admin.firestore.FieldValue.serverTimestamp(),
       },
       { merge: true },
@@ -458,10 +459,14 @@ export async function applyRewardToUser(
     return;
   }
 
+  // Parties offertes (1.1.4) : reserve bonus_part, conservee et cumulable,
+  // jamais remise a zero a minuit (voir play_balance.js). L'acces « tous les
+  // jeux jusqu'a minuit » ci-dessus reste distinct.
   transaction.set(
     refs.user(uid),
     {
-      remaining_part: admin.firestore.FieldValue.increment(rewardValue),
+      bonus_part: admin.firestore.FieldValue.increment(rewardValue),
+      bonus_part_updated_at: admin.firestore.FieldValue.serverTimestamp(),
       updated_time: admin.firestore.FieldValue.serverTimestamp(),
     },
     { merge: true },
@@ -492,12 +497,15 @@ export async function queueUserPushNotification({
   body,
   userUid,
   createdBy,
+  initialPageName = '',
 }: {
   docId: string;
   title: string;
   body: string;
   userUid: string;
   createdBy: string;
+  // App page opened on tap (FlutterFlow page name); empty: plain opening.
+  initialPageName?: string;
 }): Promise<void> {
   const ref = db.collection(pushNotificationsCollection).doc(docId);
   const existing = await ref.get();
@@ -511,7 +519,7 @@ export async function queueUserPushNotification({
     notification_image_url: '',
     notification_sound: '',
     parameter_data: '',
-    initial_page_name: '',
+    initial_page_name: initialPageName,
     target_audience: 'All',
     target_user_group: 'All',
     user_refs: paths.user(userUid),

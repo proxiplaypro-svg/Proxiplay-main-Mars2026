@@ -1,13 +1,22 @@
 import '/auth/firebase_auth/auth_util.dart';
 import '/backend/backend.dart';
+import '/utils/play_balance.dart';
 import '/backend/schema/enums/enums.dart';
 import '/components/app_bar_joueur_widget.dart';
 import '/components/bonus_game_card_widget.dart';
-import '/components/monthly_challenge_banner_widget.dart' show showMonthlyChallengeDetails;
+import '/components/monthly_challenge_banner_widget.dart'
+    show showMonthlyChallengeDetails;
 import '/components/custom_nav_bar_joueur_widget.dart';
 import '/components/game_card_widget.dart';
 import '/components/list_empty_component_widget.dart';
 import '/components/share_promo_banner_widget.dart';
+import '/components/referral_bonus_congrats_dialog.dart';
+import '/components/referral_ticket_congrats_dialog.dart';
+import '/components/bonus_reserve_announcement_dialog.dart';
+import '/utils/bonus_reserve_announcement.dart';
+import '/utils/referral_bonus_notice.dart';
+import '/utils/merchant_referral_reward.dart';
+import '/components/game_prize_deadline_rule.dart';
 import '/flutter_flow/app_styles.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
@@ -16,6 +25,8 @@ import '/models/monthly_challenge_models.dart';
 import '/services/share_promo_service.dart';
 import '/services/monthly_challenge_service.dart';
 import '/services/global_ticker_service.dart';
+import '/services/ad_system_service.dart';
+import '/utils/ad_system_utils.dart';
 import '/widgets/recent_winners_ticker.dart';
 import '/widgets/proxiplay_loading_logo.dart';
 import '/widgets/proxiplay_network_image.dart';
@@ -27,6 +38,12 @@ import '/utils/proxiplay_layout.dart';
 import '/utils/share_links.dart';
 import '/utils/winner_identity.dart';
 import 'home_games_logic.dart';
+import 'share_promo_banner_logic.dart';
+import 'merchant_referral_banner_logic.dart';
+import '/utils/referral_share_copy.dart';
+import '/widgets/ad_banner_zone.dart';
+import '/widgets/open_ad_gate.dart';
+import 'dart:async';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -52,7 +69,6 @@ class HomeJoueurPageWidget extends StatefulWidget {
 
 class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     with WidgetsBindingObserver {
-  static final Random _random = Random();
   static final Map<String, String> _cityFormatCache = {};
   static const double _homeSectionTitleLeftInset = 4.0;
   static const double _homeHorizontalCardGap = 10.0;
@@ -91,6 +107,19 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
   DateTime? _lastResumeRefresh;
   late Future<SharePromoStateViewModel?> _sharePromoFuture;
   SharePromoStateViewModel? _latestSharePromoState;
+  // Bloc "Parrainer un commercant" (bas de Home), pilotable sans release
+  // depuis app_config/merchant_referral.enabled -- meme logique fail-closed
+  // que le bonus de parrainage joueur ci-dessus (voir
+  // merchant_referral_banner_logic.dart). Le meme document donne le lot en
+  // cours (reward), affiche dans le bloc sans nouvelle version de l'app.
+  late Future<Map<String, dynamic>?> _merchantReferralConfigFuture;
+  // Bandeau publicitaire Home (apres "JEUX A LA UNE"), meme doctrine
+  // fail-closed, config dans ads/home_banner (systeme publicitaire vendu
+  // en direct, pas AdMob -- voir ad_system_utils.dart).
+  late Future<AdPlacementConfig?> _adHomeBannerFuture;
+  // Second bandeau Home, juste sous le bloc de parrainage commerçant.
+  late Future<AdPlacementConfig?> _adHomeReferralBannerFuture;
+  final _adSystemService = AdSystemService();
   late Future<List<MonthlyChallengeStateViewModel>> _monthlyChallengeFuture;
   List<MonthlyChallengeStateViewModel> _latestMonthlyChallengeStates = const [];
   final _monthlyChallengeService = MonthlyChallengeService();
@@ -101,6 +130,21 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
       _endingSoonEnseignesSectionCache = {};
   final Map<String, Future<Map<String, EnseignesRecord>>>
       _newGamesEnseignesSectionCache = {};
+  late final DateTime _homeGamesQueryStart;
+  late Stream<List<GamesRecord>> _recentlyEndedGamesStream;
+  late final Stream<QuerySnapshot<Map<String, dynamic>>>
+      _activeAnimationsStream;
+  // Same query as _activeAnimationsStream, for "Jeux terminés" only.
+  late final Stream<QuerySnapshot<Map<String, dynamic>>>
+      _finishedAnimationsStream;
+  late final Stream<QuerySnapshot<Map<String, dynamic>>> _qrOnlyGamesStream;
+  late final Stream<QuerySnapshot<Map<String, dynamic>>>
+      _activeReferralGamesStream;
+  static const _drawnReferralGameDisplayDays = 14;
+  Future<({QueryDocumentSnapshot<Map<String, dynamic>> game, String winnerLabel})?>?
+      _lastDrawnReferralGameFuture;
+  final Map<String, Stream<DocumentSnapshot<Map<String, dynamic>>>>
+      _publicAnimationWinnerStreams = {};
 
   Future<void> _ensureTickerLoaded() async {
     if (FFAppState().globalTickerMessages.isNotEmpty) {
@@ -142,12 +186,67 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
 
     _model.textController ??= TextEditingController();
     _model.textFieldFocusNode ??= FocusNode();
+    // The timestamp is deliberately stable for this Home instance. A fresh
+    // `DateTime.now()` in build made Firestore consider the ending-soon query
+    // different on every reconstruction, recreating its paged listener.
+    // Visibility is still evaluated with the current time below.
+    _homeGamesQueryStart = getCurrentTimestamp;
+    _recentlyEndedGamesStream = _createRecentlyEndedGamesStream();
+    _activeAnimationsStream = FirebaseFirestore.instance
+        .collection('animations')
+        .where('status', isEqualTo: 'active')
+        .snapshots();
+    // Each stored stream feeds exactly one StreamBuilder: a Firestore
+    // snapshots() stream is a broadcast stream that does not replay its last
+    // snapshot, so a second StreamBuilder subscribing later would wait
+    // forever ("Jeux terminés" stuck on "Chargement..." on device).
+    _finishedAnimationsStream = FirebaseFirestore.instance
+        .collection('animations')
+        .where('status', isEqualTo: 'active')
+        .snapshots();
+    _qrOnlyGamesStream = FirebaseFirestore.instance
+        .collection('games')
+        .where('access_mode', isEqualTo: 'qr_only')
+        .snapshots();
+    _activeReferralGamesStream = FirebaseFirestore.instance
+        .collection('referral_games')
+        .where('status', isEqualTo: 'active')
+        .limit(1)
+        .snapshots();
     _sharePromoFuture = _loadSharePromoState();
+    _merchantReferralConfigFuture = _loadMerchantReferralConfig();
+    _adHomeBannerFuture = _loadAdHomeBannerConfig();
+    _adHomeReferralBannerFuture = _loadAdHomeReferralBannerConfig();
     _monthlyChallengeFuture = _loadMonthlyChallengeState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _ensureTickerLoaded();
     });
+    // Annonce unique de la reserve de parties bonus (1.1.4).
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_presentBonusReserveAnnouncement());
+    });
   }
+
+  Stream<List<GamesRecord>> _createRecentlyEndedGamesStream() {
+    // The limit and the client-side 30-day rule are intentionally unchanged:
+    // historical documents do not all have fields compatible with a stricter
+    // Firestore query. Keeping the stream instance stable prevents a new
+    // listener on every Home reconstruction.
+    return queryGamesRecord(
+      queryBuilder: (query) => query.orderBy('end_date', descending: true),
+      limit: 80,
+    );
+  }
+
+  Stream<DocumentSnapshot<Map<String, dynamic>>> _publicWinnerStream(
+    String animationId,
+  ) =>
+      _publicAnimationWinnerStreams.putIfAbsent(
+        animationId,
+        () => FirebaseFirestore.instance
+            .doc('animations/$animationId/public_winner/current')
+            .snapshots(),
+      );
 
   void _markHomeDataReady({int? itemCount}) {
     if (_homeDataReady) {
@@ -171,6 +270,9 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     // carrousels generalistes (Nouveautes, Bientot finis, A la une...) qui
     // utilisent tous ce filtre de visibilite commun.
     if (game.accessMode == AccessMode.qr_only) {
+      return false;
+    }
+    if (isGameHiddenFromPlayer(game.snapshotData)) {
       return false;
     }
     return isPlayerHomeGameVisible(
@@ -428,18 +530,18 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
   double _computeHomeCardWidth(BuildContext context) {
     final screenWidth = MediaQuery.sizeOf(context).width;
     final availableWidth = screenWidth - (_homePageHorizontalPadding * 2);
-    final twoColumnWidth =
-        (availableWidth - _homeHorizontalCardGap) / 2;
+    final twoColumnWidth = (availableWidth - _homeHorizontalCardGap) / 2;
     return twoColumnWidth.clamp(140.0, AppStyles.gameCardWidth);
   }
 
+  // "Jeux à la une" lists commercial games only: the referral game has its own
+  // section, _buildReferralGamesZone, so it is never shown twice.
   Widget _buildFeaturedGamesCarousel(
     BuildContext context,
     List<GamesRecord> featuredGames,
-    String sectionName, {
-    bool showReferralGameCard = false,
-  }) {
-    if (featuredGames.isEmpty && !showReferralGameCard) {
+    String sectionName,
+  ) {
+    if (featuredGames.isEmpty) {
       return const SizedBox(
         height: AppStyles.gameCardHeight,
         child: ListEmptyComponentWidget(
@@ -463,68 +565,153 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
           renderItemCount: featuredGames.length,
         );
 
-        Widget buildCarousel({required bool hasActiveReferralGame}) {
-          final includeReferralCard =
-              showReferralGameCard && hasActiveReferralGame;
-          final itemCount =
-              featuredGames.length + (includeReferralCard ? 1 : 0);
+        return ListView.separated(
+          padding: EdgeInsets.zero,
+          primary: false,
+          scrollDirection: Axis.horizontal,
+          itemCount: featuredGames.length,
+          separatorBuilder: (_, __) =>
+              const SizedBox(width: _homeHorizontalCardGap),
+          itemBuilder: (context, index) {
+            final game = featuredGames[index];
+            _logHomeRenderItem(
+              sectionName: sectionName,
+              index: index,
+              game: game,
+            );
+            final enseigne = game.enseigneId != null
+                ? enseignesByPath[game.enseigneId!.path]
+                : null;
 
-          return ListView.separated(
-            padding: EdgeInsets.zero,
-            primary: false,
-            scrollDirection: Axis.horizontal,
-            itemCount: itemCount,
-            separatorBuilder: (_, __) =>
-                const SizedBox(width: _homeHorizontalCardGap),
-            itemBuilder: (context, rawIndex) {
-              if (includeReferralCard && rawIndex == 0) {
-                return ReferralGameCard(
-                  width: _computeHomeCardWidth(context),
-                );
-              }
-              final index = includeReferralCard ? rawIndex - 1 : rawIndex;
-              final game = featuredGames[index];
-              _logHomeRenderItem(
-                sectionName: sectionName,
-                index: index,
-                game: game,
-              );
-              final enseigne = game.enseigneId != null
-                  ? enseignesByPath[game.enseigneId!.path]
-                  : null;
+            return _buildHomeGameCard(
+              game: game,
+              enseigne: enseigne,
+              prizeText: game.prizeValue == 0
+                  ? 'Gains instantan\u00E9s'
+                  : _formatEuroAmount(game.prizeValue),
+              endDateText: game.endDate != null
+                  ? "Jusqu'au : ${dateTimeFormat('d/M/y', game.endDate, locale: FFLocalizations.of(context).languageCode)}"
+                  : "Jusqu'au : -",
+              onTap: () async {
+                await _openGameDetails(game);
+              },
+            );
+          },
+        );
+      },
+    );
+  }
 
-              return _buildHomeGameCard(
-                game: game,
-                enseigne: enseigne,
-                prizeText: game.prizeValue == 0
-                    ? 'Gains instantan\u00E9s'
-                    : _formatEuroAmount(game.prizeValue),
-                endDateText: game.endDate != null
-                    ? "Jusqu'au : ${dateTimeFormat('d/M/y', game.endDate, locale: FFLocalizations.of(context).languageCode)}"
-                    : "Jusqu'au : -",
-                onTap: () async {
-                  await _openGameDetails(game);
-                },
-              );
-            },
+  /// Last drawn referral game, shown with its winner for
+  /// _drawnReferralGameDisplayDays after the draw. Equality filters only (no
+  /// composite index); referral games are few, one at a time.
+  Future<({QueryDocumentSnapshot<Map<String, dynamic>> game, String winnerLabel})?>
+      _loadLastDrawnReferralGame() async {
+    try {
+      final snapshot = await FirebaseFirestore.instance
+          .collection('referral_games')
+          .where('status', isEqualTo: 'ended')
+          .where('draw_status', isEqualTo: 'completed')
+          .get();
+      DateTime drawnAt(QueryDocumentSnapshot<Map<String, dynamic>> doc) =>
+          (doc.data()['drawn_at'] as Timestamp?)?.toDate() ??
+          DateTime.fromMillisecondsSinceEpoch(0);
+      final games = snapshot.docs.toList()
+        ..sort((a, b) => drawnAt(b).compareTo(drawnAt(a)));
+      if (games.isEmpty ||
+          DateTime.now().difference(drawnAt(games.first)).inDays >=
+              _drawnReferralGameDisplayDays) {
+        return null;
+      }
+      return (
+        game: games.first,
+        winnerLabel: await fetchReferralGameWinnerLabel(games.first.id),
+      );
+    } catch (error) {
+      debugPrint('[home] last drawn referral game failed: $error');
+      return null;
+    }
+  }
+
+  /// "LE JEU DU PARRAINAGE": the active referral game, in its own section;
+  /// without one, the last drawn game and its winner (first name and city,
+  /// public projection) for a few days, like the other finished games.
+  /// Hidden (no space taken) when there is neither or for a guest: a guest
+  /// never queries referral_games (rules require auth). The stored
+  /// _activeReferralGamesStream is listened to here only \u2014 see
+  /// test/home_joueur_stream_sharing_source_test.dart.
+  Widget _buildReferralGamesZone(BuildContext context) {
+    if (isGuestOrAnonymous || currentUserUid.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    Widget section(
+      QueryDocumentSnapshot<Map<String, dynamic>> game,
+      String intro, {
+      String? winnerLabel,
+    }) =>
+        Column(
+          key: const ValueKey('referral-games-zone'),
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: _sectionHeader(
+            context,
+            'LE JEU DU PARRAINAGE',
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  intro,
+                  style: FlutterFlowTheme.of(context).bodyMedium.override(
+                        font: GoogleFonts.inter(
+                          fontWeight: FontWeight.w500,
+                          fontStyle:
+                              FlutterFlowTheme.of(context).bodyMedium.fontStyle,
+                        ),
+                        color: FlutterFlowTheme.of(context).secondaryText,
+                        letterSpacing: 0.0,
+                      ),
+                ),
+                const SizedBox(height: 10.0),
+                // Wide banner, like the "JEUX A SCANNER" cards.
+                ReferralGameCard(
+                  gameSnapshot: game,
+                  wide: true,
+                  winnerLabel: winnerLabel,
+                ),
+                // Same space after the card as the "BONUS FIDÉLITÉ" one, so
+                // the next title ("NOUVEAUTÉS") does not touch it.
+                const SizedBox(height: _bonusZoneTrailingSpace),
+              ],
+            ),
+          ),
+        );
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: _activeReferralGamesStream,
+      builder: (context, referralSnapshot) {
+        final docs = referralSnapshot.data?.docs ?? const [];
+        if (docs.isNotEmpty) {
+          // No promise of a win: tickets give a chance in the draw.
+          return section(
+            docs.first,
+            'Parrainez vos amis, obtenez des tickets et tentez votre chance\u00A0!',
           );
         }
-
-        if (!showReferralGameCard) {
-          return buildCarousel(hasActiveReferralGame: false);
+        if (!referralSnapshot.hasData) {
+          return const SizedBox.shrink();
         }
-
-        return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-          stream: FirebaseFirestore.instance
-              .collection('referral_games')
-              .where('status', isEqualTo: 'active')
-              .limit(1)
-              .snapshots(),
-          builder: (context, referralSnapshot) {
-            final hasActiveReferralGame =
-                referralSnapshot.data?.docs.isNotEmpty ?? false;
-            return buildCarousel(
-              hasActiveReferralGame: hasActiveReferralGame,
+        _lastDrawnReferralGameFuture ??= _loadLastDrawnReferralGame();
+        return FutureBuilder(
+          future: _lastDrawnReferralGameFuture,
+          builder: (context, drawnSnapshot) {
+            final drawn = drawnSnapshot.data;
+            if (drawn == null) {
+              return const SizedBox.shrink();
+            }
+            return section(
+              drawn.game,
+              'Le tirage a eu lieu, merci à tous les parrains\u00A0!',
+              winnerLabel: drawn.winnerLabel,
             );
           },
         );
@@ -727,6 +914,8 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     try {
       final state = await _sharePromoService.getSharePromoState();
       _latestSharePromoState = state;
+      _presentReferralBonusNotice(state.referralBonusNotice);
+      _presentReferralTicketNotice(state.referralTicketNotice);
       return state;
     } catch (_) {
       _latestSharePromoState = null;
@@ -734,7 +923,115 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     }
   }
 
-  Future<List<MonthlyChallengeStateViewModel>> _loadMonthlyChallengeState() async {
+  /// Congratulation of a granted referral bonus: once per bonus, never after
+  /// it has expired (checked again when the window is about to show).
+  void _presentReferralBonusNotice(ReferralBonusNotice? notice) {
+    if (!takeReferralBonusNotice(currentUserUid, notice, DateTime.now())) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted || !notice!.isActiveAt(DateTime.now())) {
+        return;
+      }
+      // Presented: acknowledged for every device, whatever the outcome.
+      unawaited(_sharePromoService
+          .acknowledgeReferralBonusNotice(notice.referralId)
+          .catchError((_) {}));
+      await showDialog<void>(
+        context: context,
+        builder: (_) => const ReferralBonusCongratsDialog(),
+      );
+    });
+  }
+
+  /// Annonce de la reserve de parties bonus (1.1.4) : une seule fois par
+  /// compte sur cet appareil (voir bonus_reserve_announcement.dart). Rien
+  /// n'est ecrit sur le serveur ; les regles de jeu ne changent pas.
+  Future<void> _presentBonusReserveAnnouncement() async {
+    // Laisse l'accueil s'installer (redirections, fenetre de mise a jour).
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    if (!mounted) {
+      return;
+    }
+    final isAudience = isBonusReserveAnnouncementAudience(
+      accountId: currentUserUid,
+      isGuestOrAnonymous: isGuestOrAnonymous,
+      userRole: currentUserDocument?.userRole?.name,
+    );
+    // Une autre fenetre est ouverte : l'annonce attendra une prochaine
+    // ouverture de l'accueil, sans etre comptee comme vue.
+    if (!isAudience || !(ModalRoute.of(context)?.isCurrent ?? false)) {
+      return;
+    }
+    if (!await takeBonusReserveAnnouncement(currentUserUid) || !mounted) {
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (_) => const BonusReserveAnnouncementDialog(),
+    );
+  }
+
+  /// Confirmation of a referral game ticket: once per ticket, apart from the
+  /// classic bonus window (the server sends it only before the draw).
+  void _presentReferralTicketNotice(ReferralTicketNotice? notice) {
+    if (!takeReferralTicketNotice(currentUserUid, notice)) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) {
+        return;
+      }
+      unawaited(_sharePromoService
+          .acknowledgeReferralTicketNotice(notice!.referralId)
+          .catchError((_) {}));
+      final openGame = await showDialog<bool>(
+        context: context,
+        builder: (_) => ReferralTicketCongratsDialog(notice: notice),
+      );
+      if (openGame == true && mounted) {
+        context.pushNamed(
+          ReferralGameDetailJoueurPageWidget.routeName,
+          queryParameters: {'gameId': notice.gameId},
+          extra: <String, dynamic>{'gameId': notice.gameId},
+        );
+      }
+    });
+  }
+
+  Future<Map<String, dynamic>?> _loadMerchantReferralConfig() async {
+    try {
+      final snapshot = await FirebaseFirestore.instance
+          .doc('app_config/merchant_referral')
+          .get();
+      return snapshot.data();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<AdPlacementConfig?> _loadAdHomeBannerConfig() async {
+    try {
+      return await _adSystemService.getDisplayablePlacement('home_banner',
+          signedIn: !isGuestOrAnonymous && currentUserUid.isNotEmpty);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<AdPlacementConfig?> _loadAdHomeReferralBannerConfig() async {
+    try {
+      return await _adSystemService.getDisplayablePlacement(
+        'home_banner_referral',
+        signedIn: !isGuestOrAnonymous && currentUserUid.isNotEmpty,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<List<MonthlyChallengeStateViewModel>>
+      _loadMonthlyChallengeState() async {
     if (isGuestOrAnonymous || currentUserUid.isEmpty) {
       _latestMonthlyChallengeStates = const [];
       return const [];
@@ -854,14 +1151,6 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     }
   }
 
-  bool _hasActiveReferralBonus() {
-    final accessUntil = currentUserDocument?.allGamesAccessUntil;
-    if (accessUntil == null) {
-      return false;
-    }
-    return accessUntil.isAfter(getCurrentTimestamp);
-  }
-
   String _formatEuroAmount(double value) {
     final hasDecimals = value != value.truncateToDouble();
     if (!hasDecimals) {
@@ -928,8 +1217,7 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     if (visibleStates.length == 1) {
       return visibleStates.first;
     }
-    final sorted = [...visibleStates]
-      ..sort((a, b) {
+    final sorted = [...visibleStates]..sort((a, b) {
         final byMonth = a.month.compareTo(b.month);
         return byMonth != 0 ? byMonth : a.challengeId.compareTo(b.challengeId);
       });
@@ -1008,10 +1296,11 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
 
         final visibleStates = states.where((state) => state.showCard).toList();
         if (visibleStates.length > 1) {
-          final sorted = [...visibleStates]
-            ..sort((a, b) {
+          final sorted = [...visibleStates]..sort((a, b) {
               final byMonth = a.month.compareTo(b.month);
-              return byMonth != 0 ? byMonth : a.challengeId.compareTo(b.challengeId);
+              return byMonth != 0
+                  ? byMonth
+                  : a.challengeId.compareTo(b.challengeId);
             });
           logFirebaseEvent('bonus_multiple_active_anomaly', parameters: {
             'count': visibleStates.length,
@@ -1306,10 +1595,7 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     }
 
     return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: FirebaseFirestore.instance
-          .collection('animations')
-          .where('status', isEqualTo: 'active')
-          .snapshots(),
+      stream: _activeAnimationsStream,
       builder: (context, snapshot) {
         if (snapshot.hasError) {
           return wrap(
@@ -1347,32 +1633,28 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
         // visibilité mineur) est filtré côté client comme partout ailleurs
         // dans cette page.
         return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-          stream: FirebaseFirestore.instance
-              .collection('games')
-              .where('access_mode', isEqualTo: 'qr_only')
-              .snapshots(),
+          stream: _qrOnlyGamesStream,
           builder: (context, qrGamesSnapshot) {
             final activeQrGames = (qrGamesSnapshot.data?.docs ?? const [])
                 .map((doc) => GamesRecord.fromSnapshot(doc))
                 .where((game) {
-                  if (game.hasWinner) return false;
-                  if (!game.visiblePublic) return false;
-                  if (restrictToAdultSafe && game.prohibitedForMinors) {
-                    return false;
-                  }
-                  // Pas _isGameVisibleForPlayer ici : ce filtre exclut
-                  // désormais explicitement les jeux qr_only puisqu'il sert
-                  // aux carrousels généralistes. On applique directement la
-                  // même logique de visibilité date/animation, sans exclure
-                  // qr_only (c'est justement ce qu'on liste ici).
-                  return isPlayerHomeGameVisible(
-                    now: now,
-                    animationId: game.animationId,
-                    startDate: game.startDate,
-                    endDate: game.endDate,
-                  );
-                })
-                .toList();
+              if (game.hasWinner) return false;
+              if (isGameHiddenFromPlayer(game.snapshotData)) return false;
+              if (restrictToAdultSafe && game.prohibitedForMinors) {
+                return false;
+              }
+              // Pas _isGameVisibleForPlayer ici : ce filtre exclut
+              // désormais explicitement les jeux qr_only puisqu'il sert
+              // aux carrousels généralistes. On applique directement la
+              // même logique de visibilité date/animation, sans exclure
+              // qr_only (c'est justement ce qu'on liste ici).
+              return isPlayerHomeGameVisible(
+                now: now,
+                animationId: game.animationId,
+                startDate: game.startDate,
+                endDate: game.endDate,
+              );
+            }).toList();
 
             final entries = <_ActiveShowcaseEntry>[
               ...activeAnimations.map((doc) {
@@ -1393,7 +1675,8 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
               }),
               ...activeQrGames.map((game) {
                 return _ActiveShowcaseEntry(
-                  sortDate: game.endDate ?? DateTime.fromMillisecondsSinceEpoch(0),
+                  sortDate:
+                      game.endDate ?? DateTime.fromMillisecondsSinceEpoch(0),
                   builder: () => _buildAnimationCard(
                     context,
                     name: game.name.isNotEmpty ? game.name : 'Jeu',
@@ -1423,7 +1706,7 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                         bottom: titleGap ?? 16.0,
                       ),
                       child: Text(
-                        'SCANS EN BOUTIQUE',
+                        'JEUX À SCANNER',
                         style: FlutterFlowTheme.of(context).titleLarge.override(
                               font: GoogleFonts.interTight(
                                 fontWeight: FlutterFlowTheme.of(context)
@@ -1471,22 +1754,28 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
   Widget _buildTopDynamicZone(BuildContext context) {
     return AuthUserStreamWidget(
       builder: (context) {
-        final remainingPart = getSafeRemainingPart(
-          currentUserDocument,
-          triggerRepair: true,
-          source: 'home_joueur',
+        // Parties du jour plus reserve bonus (1.1.4) : la banniere « plus de
+        // chances » n'apparait que si aucune des deux ne reste.
+        final remainingPart = playablePartsCount(
+          dailyRemaining: getSafeRemainingPart(
+            currentUserDocument,
+            triggerRepair: true,
+            source: 'home_joueur',
+          ),
+          bonusPart: currentUserDocument?.bonusPart ?? 0,
         );
         final hasRemainingPart = remainingPart > 0;
         final hasNoRemainingPart = remainingPart <= 0;
 
-        if (hasRemainingPart) {
-          return const SizedBox.shrink();
-        }
-
         // Espacement AVANT le titre gere ici (pas de marge externe sur la
         // Column parente) : quand la section est masquee, aucun espace
         // n'est consomme entre ses voisins visibles.
-        if (_hasActiveReferralBonus()) {
+        // Bonus de parrainage : affiche tant qu'il est valide, chances
+        // restantes ou non.
+        if (shouldShowReferralBonusBanner(
+          currentUserDocument?.allGamesAccessUntil,
+          getCurrentTimestamp,
+        )) {
           return const SharePromoBanner(
             data: SharePromoData(
               kind: SharePromoKind.specialCampaign,
@@ -1503,27 +1792,49 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
           );
         }
 
+        if (hasRemainingPart) {
+          return const SizedBox.shrink();
+        }
+
         if (hasNoRemainingPart) {
-          return SharePromoBanner(
-            data: SharePromoData(
-              kind: SharePromoKind.lowRemainingPlaysInvite,
-              title: '',
-              subtitle:
-                  'Aide un ami à découvrir Proxiplay et joue à tous les jeux jusqu\'à minuit.',
-              ctaLabel: 'Inviter un ami',
-              icon: Icons.volunteer_activism_rounded,
-              primaryColor: const Color(0xFFF5F6FB),
-              secondaryColor: const Color(0xFFA0134D),
-              titleColor: const Color(0xFF2C2F5B),
-              subtitleColor: const Color(0xFF2C2F5B),
-              buttonColor: const Color(0xFF2C2F5B),
-              buttonTextColor: Colors.white,
-              iconBackgroundColor: const Color(0xFFF7E6EE),
-              iconColor: const Color(0xFFA0134D),
-              animateCta: true,
-            ),
-            onTap: () {
-              _showSharePromoSheet();
+          // Pilotable depuis app_config/share_promo (enabled/isDraft/dates,
+          // cf. getSharePromoState côté backend) sans nouvelle release :
+          // bannière promotionnelle, donc fail-closed — seul un
+          // showBanner=true confirmé par le serveur l'affiche. Tant que la
+          // config n'a pas encore été chargée avec succès (demarrage,
+          // chargement en cours, erreur reseau), snapshot.data et
+          // _latestSharePromoState restent tous deux null -> bannière
+          // masquée par defaut.
+          return FutureBuilder<SharePromoStateViewModel?>(
+            future: _sharePromoFuture,
+            builder: (context, snapshot) {
+              final sharePromoState = snapshot.data ?? _latestSharePromoState;
+              if (!shouldShowHomeInviteBanner(sharePromoState)) {
+                return const SizedBox.shrink();
+              }
+
+              return SharePromoBanner(
+                data: SharePromoData(
+                  kind: SharePromoKind.lowRemainingPlaysInvite,
+                  title: '',
+                  subtitle:
+                      'Aide un ami à découvrir Proxiplay et joue à tous les jeux jusqu\'à minuit.',
+                  ctaLabel: 'Inviter un ami',
+                  icon: Icons.volunteer_activism_rounded,
+                  primaryColor: const Color(0xFFF5F6FB),
+                  secondaryColor: const Color(0xFFA0134D),
+                  titleColor: const Color(0xFF2C2F5B),
+                  subtitleColor: const Color(0xFF2C2F5B),
+                  buttonColor: const Color(0xFF2C2F5B),
+                  buttonTextColor: Colors.white,
+                  iconBackgroundColor: const Color(0xFFF7E6EE),
+                  iconColor: const Color(0xFFA0134D),
+                  animateCta: true,
+                ),
+                onTap: () {
+                  _showSharePromoSheet();
+                },
+              );
             },
           );
         }
@@ -1550,36 +1861,184 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     );
   }
 
-  String _buildRandomShareMessage({
-    required String shareLink,
-    required String? referralCode,
-    required int rewardValue,
-  }) {
-    final normalizedReferralCode = referralCode?.trim();
-    final referralCodeText = normalizedReferralCode == null ||
-            normalizedReferralCode.isEmpty
-        ? ''
-        : '\n\nCode parrainage : $normalizedReferralCode\n\n'
-            'Si le code ne se remplit pas automatiquement apr\u00E8s installation, '
-            'entre-le manuellement lors de ton inscription.';
+  // Bloc permanent "Parrainer un commercant", en bas de Home, apres les
+  // jeux -- contenu secondaire, jamais une popup, jamais affiche a chaque
+  // ouverture (c'est un bloc de contenu, pas un dialog). Reutilise
+  // SharePromoBanner (meme composant que le bonus de parrainage joueur)
+  // pour rester coherent avec le style graphique existant. Fail-closed :
+  // masque tant que app_config/merchant_referral.enabled n'est pas
+  // confirme a true par le serveur (config pas chargee, en cours de
+  // chargement ou erreur -> masque, sans espace reserve).
+  Widget _buildMerchantReferralZone(BuildContext context) {
+    return FutureBuilder<Map<String, dynamic>?>(
+      future: _merchantReferralConfigFuture,
+      builder: (context, snapshot) {
+        final enabled = snapshot.data?['enabled'];
+        if (!shouldShowMerchantReferralBanner(enabled is bool ? enabled : null)) {
+          return const SizedBox.shrink();
+        }
 
-    final templates = [
-      '$shareLink'
-          '$referralCodeText\n\n'
-          'Ton inscription avec mon code me d\u00E9bloque '
-          '$rewardValue lot${rewardValue > 1 ? 's' : ''} bonus \u00E0 minuit.',
-      'Viens jouer avec moi sur ProxiPlay \uD83C\uDF81\n\n'
-          '$shareLink'
-          '$referralCodeText\n\n'
-          'Cr\u00E9e ton compte et aide-moi \u00E0 d\u00E9bloquer '
-          '$rewardValue lot${rewardValue > 1 ? 's' : ''} bonus.',
-      'Je t\'invite sur ProxiPlay \u2728\n\n'
-          '$shareLink'
-          '$referralCodeText\n\n'
-          'Ton inscription me permet d\'obtenir '
-          '$rewardValue lot${rewardValue > 1 ? 's' : ''} bonus.',
-    ];
-    return templates[_random.nextInt(templates.length)];
+        return Padding(
+          padding: const EdgeInsets.only(top: 24.0),
+          child: _buildMerchantReferralCard(
+              context, readMerchantReferralReward(snapshot.data)),
+        );
+      },
+    );
+  }
+
+  Widget _buildMerchantReferralCard(
+      BuildContext context, MerchantReferralReward? reward) {
+    const navy = Color(0xFF2C2F5B);
+    const cardBackground = Color(0xFFFAFBFF);
+    const secondaryText = Color(0xFF667085);
+    const raspberry = Color(0xFFD64073);
+    final theme = FlutterFlowTheme.of(context);
+
+    return Semantics(
+      container: true,
+      button: true,
+      label: 'Parrainez un commerçant et recevez le lot en cours, '
+          '${merchantReferralRewardHeadline(reward)}, après son premier '
+          'abonnement réglé et la validation du parrainage.',
+      child: Material(
+        color: Colors.transparent,
+        child: Ink(
+          decoration: BoxDecoration(
+            color: cardBackground,
+            borderRadius: BorderRadius.circular(24.0),
+            border: Border.all(color: navy.withValues(alpha: 0.08)),
+            boxShadow: [
+              BoxShadow(
+                color: navy.withValues(alpha: 0.06),
+                blurRadius: 14.0,
+                offset: const Offset(0.0, 5.0),
+              ),
+            ],
+          ),
+          child: InkWell(
+            onTap: () {
+              context.pushNamed(ParrainageCommercantPageWidget.routeName);
+            },
+            borderRadius: BorderRadius.circular(24.0),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 96.0),
+              child: Padding(
+                padding: const EdgeInsetsDirectional.fromSTEB(
+                    20.0, 16.0, 14.0, 16.0),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'Parrainez un commerçant',
+                            style: theme.titleMedium.override(
+                              font: GoogleFonts.interTight(
+                                fontWeight: FontWeight.w800,
+                                fontStyle: theme.titleMedium.fontStyle,
+                              ),
+                              color: navy,
+                              letterSpacing: 0.0,
+                              fontWeight: FontWeight.w800,
+                              fontStyle: theme.titleMedium.fontStyle,
+                            ),
+                          ),
+                          const SizedBox(height: 5.0),
+                          Text.rich(
+                            TextSpan(
+                              children: [
+                                // Lot en cours : valeur puis description,
+                                // ou texte de secours si aucun lot valide.
+                                if (reward != null &&
+                                    reward.valueText.isNotEmpty)
+                                  TextSpan(
+                                    text: '${reward.valueText} ',
+                                    style: GoogleFonts.interTight(
+                                      color: raspberry,
+                                      fontSize: 19.0,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                TextSpan(
+                                  text: reward?.description ??
+                                      kMerchantReferralRewardFallback,
+                                  style: GoogleFonts.interTight(
+                                    color: raspberry,
+                                    fontSize: 15.0,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const TextSpan(
+                                    text:
+                                        ' après le premier abonnement réglé et validation.'),
+                              ],
+                            ),
+                            style: theme.bodyMedium.override(
+                              font: GoogleFonts.inter(
+                                fontWeight: FontWeight.w500,
+                                fontStyle: theme.bodyMedium.fontStyle,
+                              ),
+                              color: secondaryText,
+                              letterSpacing: 0.0,
+                              fontWeight: FontWeight.w500,
+                              fontStyle: theme.bodyMedium.fontStyle,
+                            ),
+                          ),
+                          // Meme mention que les autres lots, seulement si
+                          // le lot a une date limite d'utilisation.
+                          if (reward?.deadline != null) ...[
+                            const SizedBox(height: 6.0),
+                            GamePrizeDeadlineRule(
+                              deadline: reward!.deadline,
+                              style: GoogleFonts.inter(
+                                  fontSize: 12.5, color: secondaryText),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8.0),
+                    Icon(
+                      Icons.arrow_forward_rounded,
+                      color: raspberry,
+                      size: 22.0,
+                      semanticLabel: 'Ouvrir le parrainage commerçant',
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Bandeau publicitaire Home (vendu en direct par ProxiPlay, pas AdMob),
+  // place juste apres le carrousel "JEUX A LA UNE" dans les 3 variantes de
+  // Home -- les jeux restent le tout premier contenu visible, la pub reste
+  // secondaire. Fail-closed comme le bloc parrainage commercant : toute
+  // config absente/desactivee/hors fenetre masque le bandeau sans espace
+  // reserve.
+  Widget _buildAdHomeBannerZone(BuildContext context) {
+    return AdBannerZone(
+      placement: 'home_banner',
+      configFuture: _adHomeBannerFuture,
+      service: _adSystemService,
+      trailingSpace: 16.0,
+    );
+  }
+
+  Widget _buildAdHomeReferralBannerZone(BuildContext context) {
+    return AdBannerZone(
+      placement: 'home_banner_referral',
+      configFuture: _adHomeReferralBannerFuture,
+      service: _adSystemService,
+    );
   }
 
   String _normalizeVisibleText(String? value, {required String fallback}) {
@@ -1636,12 +2095,12 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     );
     final shareLink = _resolveShareLink(response);
     final referralCode = extractReferralCodeFromUri(Uri.tryParse(shareLink));
-    final rewardValue = _latestSharePromoState?.rewardValue ?? 1;
     return {
       'shareLink': shareLink,
-      'shareText': _buildRandomShareMessage(
-        shareLink: shareLink,
-        rewardValue: rewardValue,
+      // The server says whether a referral game runs: the friend is then told
+      // the inviter earns a draw ticket, not the "until midnight" access.
+      'shareText': buildReferralInviteMessage(
+        referralGameActive: referralGameActiveFrom(response),
         referralCode: referralCode,
       ),
     };
@@ -1873,11 +2332,23 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
 
   Future<void> _refreshHomeContent() async {
     await refreshCurrentUserDocument();
+    // A PagingController does not own the Firestore subscriptions that feed
+    // its live pages. Stop those first, then ask each carousel for a fresh
+    // first page; otherwise every pull-to-refresh leaves prior listeners
+    // active in the background.
+    await _model.cancelHomeGamePagingSubscriptions();
     _sharePromoFuture = _loadSharePromoState();
+    _merchantReferralConfigFuture = _loadMerchantReferralConfig();
+    _adHomeBannerFuture = _loadAdHomeBannerConfig();
+    _adHomeReferralBannerFuture = _loadAdHomeReferralBannerConfig();
     // Vider les caches d'enseignes pour forcer le rechargement des données fraîches.
     _featuredEnseignesSectionCache.clear();
     _endingSoonEnseignesSectionCache.clear();
     _newGamesEnseignesSectionCache.clear();
+    _recentlyEndedGamesStream = _createRecentlyEndedGamesStream();
+    if (mounted) {
+      safeSetState(() {});
+    }
     final controllers = <PagingController<DocumentSnapshot?, GamesRecord>?>[
       _model.listViewPagingController2,
       _model.listViewPagingController3,
@@ -1921,6 +2392,14 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
 
   @override
   Widget build(BuildContext context) {
+    // The opening interstitial belongs to the player Home only.
+    return OpenAdGate(
+      signedIn: !isGuestOrAnonymous && currentUserUid.isNotEmpty,
+      child: Builder(builder: _buildHomeContent),
+    );
+  }
+
+  Widget _buildHomeContent(BuildContext context) {
     if (!_homeDataReady) {
       return Scaffold(
         backgroundColor: Colors.white,
@@ -1989,8 +2468,8 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                 background: const SizedBox.shrink(),
                 centerTitle: true,
                 expandedTitleScale: 1.0,
-                titlePadding:
-                    const EdgeInsetsDirectional.fromSTEB(20.0, 30.0, 20.0, 10.0),
+                titlePadding: const EdgeInsetsDirectional.fromSTEB(
+                    20.0, 30.0, 20.0, 10.0),
               ),
             ),
           ),
@@ -2002,714 +2481,1077 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
             children: [
               SafeArea(
                 top: false,
-            child: Container(
-              height: double.infinity,
-              decoration: BoxDecoration(
-                image: DecorationImage(
-                  fit: BoxFit.cover,
-                  image: Image.asset(
-                    'assets/images/Background.png',
-                  ).image,
-                ),
-              ),
-              child: Stack(
-                children: [
-                  Container(
-                    height: double.infinity,
-                    decoration: const BoxDecoration(),
-                    child: Padding(
-                      padding: const EdgeInsetsDirectional.fromSTEB(
-                          20.0, 0.0, 20.0, 100.0),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.max,
-                        mainAxisAlignment: MainAxisAlignment.start,
-                        children: [
-                          if (_model.searchActive)
-                            Expanded(
-                              child: Container(
-                                width: double.infinity,
-                                decoration: const BoxDecoration(),
-                                child: Builder(
-                                  builder: (context) {
-                                    final search = _model.simpleSearchResults
-                                        .where(_isGameVisibleForPlayer)
-                                        .toList();
-                                    if (search.isEmpty) {
-                                      return const ListEmptyComponentWidget(
-                                        title: 'Liste vide',
-                                        description:
-                                            'Aucun jeux pour le moment',
-                                      );
-                                    }
+                child: Container(
+                  height: double.infinity,
+                  decoration: BoxDecoration(
+                    image: DecorationImage(
+                      fit: BoxFit.cover,
+                      image: Image.asset(
+                        'assets/images/Background.png',
+                      ).image,
+                    ),
+                  ),
+                  child: Stack(
+                    children: [
+                      Container(
+                        height: double.infinity,
+                        decoration: const BoxDecoration(),
+                        child: Padding(
+                          padding: const EdgeInsetsDirectional.fromSTEB(
+                              20.0, 0.0, 20.0, 100.0),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.max,
+                            mainAxisAlignment: MainAxisAlignment.start,
+                            children: [
+                              if (_model.searchActive)
+                                Expanded(
+                                  child: Container(
+                                    width: double.infinity,
+                                    decoration: const BoxDecoration(),
+                                    child: Builder(
+                                      builder: (context) {
+                                        final search = _model
+                                            .simpleSearchResults
+                                            .where(_isGameVisibleForPlayer)
+                                            .toList();
+                                        if (search.isEmpty) {
+                                          return const ListEmptyComponentWidget(
+                                            title: 'Liste vide',
+                                            description:
+                                                'Aucun jeux pour le moment',
+                                          );
+                                        }
 
-                                    return ListView.separated(
-                                      padding: EdgeInsets.zero,
-                                      scrollDirection: Axis.vertical,
-                                      itemCount: search.length,
-                                      separatorBuilder: (_, __) =>
-                                          const SizedBox(height: 10.0),
-                                      itemBuilder: (context, searchIndex) {
-                                        final searchItem = search[searchIndex];
-                                        return Container(
-                                          decoration: BoxDecoration(
-                                            color: FlutterFlowTheme.of(context)
-                                                .secondaryBackground,
-                                            borderRadius:
-                                                BorderRadius.circular(20.0),
-                                          ),
-                                          child: StreamBuilder<EnseignesRecord>(
-                                            stream: EnseignesRecord.getDocument(
-                                                searchItem.enseigneId!),
-                                            builder: (context, snapshot) {
-                                              // Customize what your widget looks like when it's loading.
-                                              if (!snapshot.hasData) {
-                                                return const SizedBox.shrink();
-                                              }
+                                        return ListView.separated(
+                                          padding: EdgeInsets.zero,
+                                          scrollDirection: Axis.vertical,
+                                          itemCount: search.length,
+                                          separatorBuilder: (_, __) =>
+                                              const SizedBox(height: 10.0),
+                                          itemBuilder: (context, searchIndex) {
+                                            final searchItem =
+                                                search[searchIndex];
+                                            return Container(
+                                              decoration: BoxDecoration(
+                                                color:
+                                                    FlutterFlowTheme.of(context)
+                                                        .secondaryBackground,
+                                                borderRadius:
+                                                    BorderRadius.circular(20.0),
+                                              ),
+                                              child: StreamBuilder<
+                                                  EnseignesRecord>(
+                                                stream:
+                                                    EnseignesRecord.getDocument(
+                                                        searchItem.enseigneId!),
+                                                builder: (context, snapshot) {
+                                                  // Customize what your widget looks like when it's loading.
+                                                  if (!snapshot.hasData) {
+                                                    return const SizedBox
+                                                        .shrink();
+                                                  }
 
-                                              final rowEnseignesRecord =
-                                                  snapshot.data!;
+                                                  final rowEnseignesRecord =
+                                                      snapshot.data!;
 
-                                              return InkWell(
-                                                splashColor: Colors.transparent,
-                                                focusColor: Colors.transparent,
-                                                hoverColor: Colors.transparent,
-                                                highlightColor:
-                                                    Colors.transparent,
-                                                onTap: () async {
-                                                  context.pushNamed(
-                                                    JeuDetailJoueurPageWidget
-                                                        .routeName,
-                                                    queryParameters: {
-                                                      'gameDoc': serializeParam(
-                                                        searchItem,
-                                                        ParamType.Document,
-                                                      ),
-                                                      'enseigneDoc':
-                                                          serializeParam(
-                                                        rowEnseignesRecord,
-                                                        ParamType.Document,
-                                                      ),
-                                                    }.withoutNulls,
-                                                    extra: <String, dynamic>{
-                                                      'gameDoc': searchItem,
-                                                      'enseigneDoc':
-                                                          rowEnseignesRecord,
-                                                      'source': 'home_search',
-                                                      kTransitionInfoKey:
-                                                          const TransitionInfo(
-                                                        hasTransition: true,
-                                                        transitionType:
-                                                            PageTransitionType
-                                                                .fade,
-                                                      ),
+                                                  return InkWell(
+                                                    splashColor:
+                                                        Colors.transparent,
+                                                    focusColor:
+                                                        Colors.transparent,
+                                                    hoverColor:
+                                                        Colors.transparent,
+                                                    highlightColor:
+                                                        Colors.transparent,
+                                                    onTap: () async {
+                                                      context.pushNamed(
+                                                        JeuDetailJoueurPageWidget
+                                                            .routeName,
+                                                        queryParameters: {
+                                                          'gameDoc':
+                                                              serializeParam(
+                                                            searchItem,
+                                                            ParamType.Document,
+                                                          ),
+                                                          'enseigneDoc':
+                                                              serializeParam(
+                                                            rowEnseignesRecord,
+                                                            ParamType.Document,
+                                                          ),
+                                                        }.withoutNulls,
+                                                        extra: <String,
+                                                            dynamic>{
+                                                          'gameDoc': searchItem,
+                                                          'enseigneDoc':
+                                                              rowEnseignesRecord,
+                                                          'source':
+                                                              'home_search',
+                                                          kTransitionInfoKey:
+                                                              const TransitionInfo(
+                                                            hasTransition: true,
+                                                            transitionType:
+                                                                PageTransitionType
+                                                                    .fade,
+                                                          ),
+                                                        },
+                                                      );
                                                     },
-                                                  );
-                                                },
-                                                child: Row(
-                                                  mainAxisSize:
-                                                      MainAxisSize.max,
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.center,
-                                                  children: [
-                                                    Expanded(
-                                                      flex: 1,
-                                                      child: Container(
-                                                        height: 130.0,
-                                                        decoration:
-                                                            const BoxDecoration(),
-                                                        child: ClipRRect(
-                                                          borderRadius:
-                                                              BorderRadius
-                                                                  .circular(
-                                                                      8.0),
-                                                          child:
-                                                              ProxiplayNetworkImage(
-                                                            imageUrl: searchItem
-                                                                .photo,
-                                                            fit: BoxFit.cover,
+                                                    child: Row(
+                                                      mainAxisSize:
+                                                          MainAxisSize.max,
+                                                      crossAxisAlignment:
+                                                          CrossAxisAlignment
+                                                              .center,
+                                                      children: [
+                                                        Expanded(
+                                                          flex: 1,
+                                                          child: Container(
+                                                            height: 130.0,
+                                                            decoration:
+                                                                const BoxDecoration(),
+                                                            child: ClipRRect(
+                                                              borderRadius:
+                                                                  BorderRadius
+                                                                      .circular(
+                                                                          8.0),
+                                                              child:
+                                                                  ProxiplayNetworkImage(
+                                                                imageUrl:
+                                                                    searchItem
+                                                                        .photo,
+                                                                fit: BoxFit
+                                                                    .cover,
+                                                              ),
+                                                            ),
                                                           ),
                                                         ),
-                                                      ),
-                                                    ),
-                                                    Expanded(
-                                                      flex: 2,
-                                                      child: Padding(
-                                                        padding:
-                                                            const EdgeInsetsDirectional
-                                                                .fromSTEB(10.0,
-                                                                0.0, 0.0, 0.0),
-                                                        child: Column(
-                                                          mainAxisSize:
-                                                              MainAxisSize.max,
-                                                          mainAxisAlignment:
-                                                              MainAxisAlignment
-                                                                  .start,
-                                                          crossAxisAlignment:
-                                                              CrossAxisAlignment
-                                                                  .start,
-                                                          children: [
-                                                            Text(
-                                                              searchItem.name,
-                                                              style: FlutterFlowTheme
-                                                                      .of(context)
-                                                                  .bodyMedium
-                                                                  .override(
-                                                                    font: GoogleFonts
-                                                                        .inter(
-                                                                      fontWeight:
-                                                                          FontWeight
-                                                                              .w600,
-                                                                      fontStyle: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .bodyMedium
-                                                                          .fontStyle,
-                                                                    ),
-                                                                    letterSpacing:
-                                                                        0.0,
-                                                                    fontWeight:
-                                                                        FontWeight
-                                                                            .w600,
-                                                                    fontStyle: FlutterFlowTheme.of(
-                                                                            context)
-                                                                        .bodyMedium
-                                                                        .fontStyle,
-                                                                  ),
-                                                            ),
-                                                            Column(
+                                                        Expanded(
+                                                          flex: 2,
+                                                          child: Padding(
+                                                            padding:
+                                                                const EdgeInsetsDirectional
+                                                                    .fromSTEB(
+                                                                    10.0,
+                                                                    0.0,
+                                                                    0.0,
+                                                                    0.0),
+                                                            child: Column(
                                                               mainAxisSize:
                                                                   MainAxisSize
                                                                       .max,
                                                               mainAxisAlignment:
                                                                   MainAxisAlignment
-                                                                      .spaceEvenly,
+                                                                      .start,
+                                                              crossAxisAlignment:
+                                                                  CrossAxisAlignment
+                                                                      .start,
                                                               children: [
-                                                                Row(
-                                                                  mainAxisSize:
-                                                                      MainAxisSize
-                                                                          .max,
-                                                                  children: [
-                                                                    Icon(
-                                                                      Icons
-                                                                          .store_sharp,
-                                                                      color: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .primaryText,
-                                                                      size:
-                                                                          18.0,
-                                                                    ),
-                                                                    Text(
-                                                                      rowEnseignesRecord
-                                                                          .name,
-                                                                      style: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .bodySmall
-                                                                          .override(
-                                                                            font:
-                                                                                GoogleFonts.inter(
-                                                                              fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
-                                                                              fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
-                                                                            ),
-                                                                            letterSpacing:
-                                                                                0.0,
-                                                                            fontWeight:
-                                                                                FlutterFlowTheme.of(context).bodySmall.fontWeight,
-                                                                            fontStyle:
-                                                                                FlutterFlowTheme.of(context).bodySmall.fontStyle,
-                                                                          ),
-                                                                    ),
-                                                                  ],
-                                                                ),
-                                                                Row(
-                                                                  mainAxisSize:
-                                                                      MainAxisSize
-                                                                          .max,
-                                                                  children: [
-                                                                    Icon(
-                                                                      Icons
-                                                                          .location_on_sharp,
-                                                                      color: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .primaryText,
-                                                                      size:
-                                                                          18.0,
-                                                                    ),
-                                                                    Text(
-                                                                      rowEnseignesRecord
-                                                                          .city,
-                                                                      style: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .bodySmall
-                                                                          .override(
-                                                                            font:
-                                                                                GoogleFonts.inter(
-                                                                              fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
-                                                                              fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
-                                                                            ),
-                                                                            letterSpacing:
-                                                                                0.0,
-                                                                            fontWeight:
-                                                                                FlutterFlowTheme.of(context).bodySmall.fontWeight,
-                                                                            fontStyle:
-                                                                                FlutterFlowTheme.of(context).bodySmall.fontStyle,
-                                                                          ),
-                                                                    ),
-                                                                  ],
-                                                                ),
-                                                                Row(
-                                                                  mainAxisSize:
-                                                                      MainAxisSize
-                                                                          .max,
-                                                                  children: [
-                                                                    FaIcon(
-                                                                      FontAwesomeIcons
-                                                                          .piggyBank,
-                                                                      color: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .primaryText,
-                                                                      size:
-                                                                          18.0,
-                                                                    ),
-                                                                    Text(
-                                                                      ' Valeur : ',
-                                                                      style: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .bodySmall
-                                                                          .override(
-                                                                            font:
-                                                                                GoogleFonts.inter(
-                                                                              fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
-                                                                              fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
-                                                                            ),
-                                                                            letterSpacing:
-                                                                                0.0,
-                                                                            fontWeight:
-                                                                                FlutterFlowTheme.of(context).bodySmall.fontWeight,
-                                                                            fontStyle:
-                                                                                FlutterFlowTheme.of(context).bodySmall.fontStyle,
-                                                                          ),
-                                                                    ),
-                                                                    Text(
-                                                                      searchItem.prizeValue ==
-                                                                              0
-                                                                          ? 'Gains instantan\u00E9s'
-                                                                          : '${searchItem.prizeValue.toString()} \u20AC',
-                                                                      style: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .bodySmall
-                                                                          .override(
-                                                                            font:
-                                                                                GoogleFonts.inter(
-                                                                              fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
-                                                                              fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
-                                                                            ),
-                                                                            letterSpacing:
-                                                                                0.0,
-                                                                            fontWeight:
-                                                                                FlutterFlowTheme.of(context).bodySmall.fontWeight,
-                                                                            fontStyle:
-                                                                                FlutterFlowTheme.of(context).bodySmall.fontStyle,
-                                                                          ),
-                                                                    ),
-                                                                  ],
-                                                                ),
-                                                                Row(
-                                                                  mainAxisSize:
-                                                                      MainAxisSize
-                                                                          .max,
-                                                                  children: [
-                                                                    Icon(
-                                                                      Icons
-                                                                          .calendar_month,
-                                                                      color: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .primaryText,
-                                                                      size:
-                                                                          18.0,
-                                                                    ),
-                                                                    Text(
-                                                                      ' Valable jusqu\'au : ',
-                                                                      style: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .bodySmall
-                                                                          .override(
-                                                                            font:
-                                                                                GoogleFonts.inter(
-                                                                              fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
-                                                                              fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
-                                                                            ),
-                                                                            letterSpacing:
-                                                                                0.0,
-                                                                            fontWeight:
-                                                                                FlutterFlowTheme.of(context).bodySmall.fontWeight,
-                                                                            fontStyle:
-                                                                                FlutterFlowTheme.of(context).bodySmall.fontStyle,
-                                                                          ),
-                                                                    ),
-                                                                    Text(
-                                                                      dateTimeFormat(
-                                                                        "d/M/y",
-                                                                        searchItem
-                                                                            .endDate!,
-                                                                        locale:
-                                                                            FFLocalizations.of(context).languageCode,
+                                                                Text(
+                                                                  searchItem
+                                                                      .name,
+                                                                  style: FlutterFlowTheme.of(
+                                                                          context)
+                                                                      .bodyMedium
+                                                                      .override(
+                                                                        font: GoogleFonts
+                                                                            .inter(
+                                                                          fontWeight:
+                                                                              FontWeight.w600,
+                                                                          fontStyle: FlutterFlowTheme.of(context)
+                                                                              .bodyMedium
+                                                                              .fontStyle,
+                                                                        ),
+                                                                        letterSpacing:
+                                                                            0.0,
+                                                                        fontWeight:
+                                                                            FontWeight.w600,
+                                                                        fontStyle: FlutterFlowTheme.of(context)
+                                                                            .bodyMedium
+                                                                            .fontStyle,
                                                                       ),
-                                                                      style: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .bodySmall
-                                                                          .override(
-                                                                            font:
-                                                                                GoogleFonts.inter(
-                                                                              fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
-                                                                              fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
-                                                                            ),
-                                                                            letterSpacing:
-                                                                                0.0,
-                                                                            fontWeight:
-                                                                                FlutterFlowTheme.of(context).bodySmall.fontWeight,
-                                                                            fontStyle:
-                                                                                FlutterFlowTheme.of(context).bodySmall.fontStyle,
-                                                                          ),
+                                                                ),
+                                                                Column(
+                                                                  mainAxisSize:
+                                                                      MainAxisSize
+                                                                          .max,
+                                                                  mainAxisAlignment:
+                                                                      MainAxisAlignment
+                                                                          .spaceEvenly,
+                                                                  children: [
+                                                                    Row(
+                                                                      mainAxisSize:
+                                                                          MainAxisSize
+                                                                              .max,
+                                                                      children: [
+                                                                        Icon(
+                                                                          Icons
+                                                                              .store_sharp,
+                                                                          color:
+                                                                              FlutterFlowTheme.of(context).primaryText,
+                                                                          size:
+                                                                              18.0,
+                                                                        ),
+                                                                        Text(
+                                                                          rowEnseignesRecord
+                                                                              .name,
+                                                                          style: FlutterFlowTheme.of(context)
+                                                                              .bodySmall
+                                                                              .override(
+                                                                                font: GoogleFonts.inter(
+                                                                                  fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
+                                                                                  fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
+                                                                                ),
+                                                                                letterSpacing: 0.0,
+                                                                                fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
+                                                                                fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
+                                                                              ),
+                                                                        ),
+                                                                      ],
                                                                     ),
-                                                                  ],
+                                                                    Row(
+                                                                      mainAxisSize:
+                                                                          MainAxisSize
+                                                                              .max,
+                                                                      children: [
+                                                                        Icon(
+                                                                          Icons
+                                                                              .location_on_sharp,
+                                                                          color:
+                                                                              FlutterFlowTheme.of(context).primaryText,
+                                                                          size:
+                                                                              18.0,
+                                                                        ),
+                                                                        Text(
+                                                                          rowEnseignesRecord
+                                                                              .city,
+                                                                          style: FlutterFlowTheme.of(context)
+                                                                              .bodySmall
+                                                                              .override(
+                                                                                font: GoogleFonts.inter(
+                                                                                  fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
+                                                                                  fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
+                                                                                ),
+                                                                                letterSpacing: 0.0,
+                                                                                fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
+                                                                                fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
+                                                                              ),
+                                                                        ),
+                                                                      ],
+                                                                    ),
+                                                                    Row(
+                                                                      mainAxisSize:
+                                                                          MainAxisSize
+                                                                              .max,
+                                                                      children: [
+                                                                        FaIcon(
+                                                                          FontAwesomeIcons
+                                                                              .piggyBank,
+                                                                          color:
+                                                                              FlutterFlowTheme.of(context).primaryText,
+                                                                          size:
+                                                                              18.0,
+                                                                        ),
+                                                                        Text(
+                                                                          ' Valeur : ',
+                                                                          style: FlutterFlowTheme.of(context)
+                                                                              .bodySmall
+                                                                              .override(
+                                                                                font: GoogleFonts.inter(
+                                                                                  fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
+                                                                                  fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
+                                                                                ),
+                                                                                letterSpacing: 0.0,
+                                                                                fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
+                                                                                fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
+                                                                              ),
+                                                                        ),
+                                                                        Text(
+                                                                          searchItem.prizeValue == 0
+                                                                              ? 'Gains instantan\u00E9s'
+                                                                              : '${searchItem.prizeValue.toString()} \u20AC',
+                                                                          style: FlutterFlowTheme.of(context)
+                                                                              .bodySmall
+                                                                              .override(
+                                                                                font: GoogleFonts.inter(
+                                                                                  fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
+                                                                                  fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
+                                                                                ),
+                                                                                letterSpacing: 0.0,
+                                                                                fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
+                                                                                fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
+                                                                              ),
+                                                                        ),
+                                                                      ],
+                                                                    ),
+                                                                    Row(
+                                                                      mainAxisSize:
+                                                                          MainAxisSize
+                                                                              .max,
+                                                                      children: [
+                                                                        Icon(
+                                                                          Icons
+                                                                              .calendar_month,
+                                                                          color:
+                                                                              FlutterFlowTheme.of(context).primaryText,
+                                                                          size:
+                                                                              18.0,
+                                                                        ),
+                                                                        Text(
+                                                                          ' Valable jusqu\'au : ',
+                                                                          style: FlutterFlowTheme.of(context)
+                                                                              .bodySmall
+                                                                              .override(
+                                                                                font: GoogleFonts.inter(
+                                                                                  fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
+                                                                                  fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
+                                                                                ),
+                                                                                letterSpacing: 0.0,
+                                                                                fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
+                                                                                fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
+                                                                              ),
+                                                                        ),
+                                                                        Text(
+                                                                          dateTimeFormat(
+                                                                            "d/M/y",
+                                                                            searchItem.endDate!,
+                                                                            locale:
+                                                                                FFLocalizations.of(context).languageCode,
+                                                                          ),
+                                                                          style: FlutterFlowTheme.of(context)
+                                                                              .bodySmall
+                                                                              .override(
+                                                                                font: GoogleFonts.inter(
+                                                                                  fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
+                                                                                  fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
+                                                                                ),
+                                                                                letterSpacing: 0.0,
+                                                                                fontWeight: FlutterFlowTheme.of(context).bodySmall.fontWeight,
+                                                                                fontStyle: FlutterFlowTheme.of(context).bodySmall.fontStyle,
+                                                                              ),
+                                                                        ),
+                                                                      ],
+                                                                    ),
+                                                                  ].divide(const SizedBox(
+                                                                      height:
+                                                                          5.0)),
                                                                 ),
                                                               ].divide(
                                                                   const SizedBox(
                                                                       height:
                                                                           5.0)),
                                                             ),
-                                                          ].divide(
-                                                              const SizedBox(
-                                                                  height: 5.0)),
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              );
-                                            },
-                                          ),
-                                        );
-                                      },
-                                    );
-                                  },
-                                ),
-                              ),
-                            ),
-                          if (!_model.searchActive)
-                            Expanded(
-                              child: Container(
-                                decoration: const BoxDecoration(),
-                                child: Builder(
-                                  builder: (context) {
-                                    if (currentUserUid != '' || isGuestUser) {
-                                      return Builder(
-                                        builder: (context) {
-                                          if (_showsFullGameCatalog) {
-                                            _logHomeUserContext(
-                                              branchName: 'adult_standard',
-                                              isMinor: false,
-                                            );
-                                            _runHomeBranchDiagnostics(
-                                              branchName: 'adult_standard',
-                                            );
-                                            return RefreshIndicator(
-                                              key: const Key(
-                                                  'RefreshIndicator_967r95af'),
-                                              onRefresh: _refreshHomeContent,
-                                              child: SingleChildScrollView(
-                                                physics:
-                                                    const AlwaysScrollableScrollPhysics(),
-                                                child: Column(
-                                                  mainAxisSize:
-                                                      MainAxisSize.max,
-                                                  children: [
-                                                    _buildTopDynamicZone(
-                                                        context),
-                                                    _buildRecentWinnersZone(),
-                                                    Container(
-                                                      width: double.infinity,
-                                                      decoration:
-                                                          const BoxDecoration(),
-                                                      child: Column(
-                                                        mainAxisSize:
-                                                            MainAxisSize.max,
-                                                        crossAxisAlignment:
-                                                            CrossAxisAlignment
-                                                                .stretch,
-                                                        children: _sectionHeader(
-                                                          context,
-                                                          'JEUX \u00C0 LA UNE',
-                                                          Builder(
-                                                            builder: (context) {
-                                                              _logHomeQueryBranch(
-                                                                sectionName:
-                                                                    'featured',
-                                                                branchName:
-                                                                    'adult_standard',
-                                                                clauses: const [
-                                                                  'hasWinner == false',
-                                                                  'orderBy prize_value desc',
-                                                                ],
-                                                              );
-                                                              final featuredController =
-                                                                  _model
-                                                                      .setListViewController2(
-                                                                GamesRecord
-                                                                    .collection
-                                                                    .where(
-                                                                      'hasWinner',
-                                                                      isEqualTo:
-                                                                          false,
-                                                                    )
-                                                                    .orderBy(
-                                                                        'prize_value',
-                                                                        descending:
-                                                                            true),
-                                                              );
-                                                              return ListenableBuilder(
-                                                                listenable:
-                                                                    featuredController,
-                                                                builder:
-                                                                    (context,
-                                                                        _) {
-                                                                  final featuredGames = (featuredController
-                                                                              .itemList ??
-                                                                          const <GamesRecord>[])
-                                                                      .where(
-                                                                          _isGameVisibleForPlayer)
-                                                                      .toList();
-
-                                                                  if (featuredController
-                                                                          .itemList !=
-                                                                      null) {
-                                                                    return Container(
-                                                                      width: double
-                                                                          .infinity,
-                                                                      height: AppStyles
-                                                                              .gameCardHeight +
-                                                                          8.0,
-                                                                      decoration:
-                                                                          const BoxDecoration(),
-                                                                      child:
-                                                                          _buildFeaturedGamesCarousel(
-                                                                        context,
-                                                                        featuredGames,
-                                                                        'À la une',
-                                                                        showReferralGameCard:
-                                                                            true,
-                                                                      ),
-                                                                    );
-                                                                  }
-
-                                                                  return FutureBuilder<
-                                                                      Map<String,
-                                                                          EnseignesRecord>>(
-                                                                    future:
-                                                                        _getFeaturedEnseignesForGames(
-                                                                      featuredGames,
-                                                                    ),
-                                                                    builder:
-                                                                        (context,
-                                                                            enseignesSnapshot) {
-                                                                      final enseignesByPath = enseignesSnapshot
-                                                                              .data ??
-                                                                          const <String,
-                                                                              EnseignesRecord>{};
-
-                                                                      return Container(
-                                                                        width: double
-                                                                            .infinity,
-                                                                        height: AppStyles.gameCardHeight +
-                                                                            8.0,
-                                                                        decoration:
-                                                                            const BoxDecoration(),
-                                                                        child: PagedListView<
-                                                                            DocumentSnapshot<Object?>?,
-                                                                            GamesRecord>.separated(
-                                                                          pagingController:
-                                                                              featuredController,
-                                                                          padding:
-                                                                              EdgeInsets.zero,
-                                                                          primary:
-                                                                              false,
-                                                                          reverse:
-                                                                              false,
-                                                                          scrollDirection:
-                                                                              Axis.horizontal,
-                                                                          separatorBuilder:
-                                                                              (context, separatorIndex) {
-                                                                            final items =
-                                                                                featuredController.itemList ?? const <GamesRecord>[];
-                                                                            final currentItemVisible =
-                                                                                separatorIndex < items.length && _isGameVisibleForPlayer(items[separatorIndex]);
-                                                                            final nextItemVisible =
-                                                                                separatorIndex + 1 < items.length && _isGameVisibleForPlayer(items[separatorIndex + 1]);
-
-                                                                            if (!currentItemVisible ||
-                                                                                !nextItemVisible) {
-                                                                              return const SizedBox.shrink();
-                                                                            }
-
-                                                                            return const SizedBox(width: _homeHorizontalCardGap);
-                                                                          },
-                                                                          builderDelegate:
-                                                                              PagedChildBuilderDelegate<GamesRecord>(
-                                                                            // Customize what your widget looks like when it's loading the first page.
-                                                                            firstPageProgressIndicatorBuilder: (_) =>
-                                                                                _buildHomeCarouselLoading(),
-                                                                            // Customize what your widget looks like when it's loading another page.
-                                                                            newPageProgressIndicatorBuilder: (_) =>
-                                                                                _buildHomeCarouselLoading(
-                                                                              message: 'Chargement...',
-                                                                            ),
-                                                                            firstPageErrorIndicatorBuilder: (_) =>
-                                                                                _buildHomeCarouselError(
-                                                                              error: featuredController.error,
-                                                                              onRetry: featuredController.refresh,
-                                                                            ),
-                                                                            newPageErrorIndicatorBuilder: (_) =>
-                                                                                _buildHomeCarouselError(
-                                                                              error: featuredController.error,
-                                                                              onRetry: featuredController.refresh,
-                                                                            ),
-                                                                            noItemsFoundIndicatorBuilder: (_) =>
-                                                                                const SizedBox(
-                                                                              height: AppStyles.gameCardHeight,
-                                                                              child: ListEmptyComponentWidget(
-                                                                                title: 'Liste vide',
-                                                                                description: 'Il n\'y a pas de jeux pour le moment',
-                                                                              ),
-                                                                            ),
-                                                                            itemBuilder: (context,
-                                                                                listViewGamesRecord,
-                                                                                listViewIndex) {
-                                                                              if (!_isGameVisibleForPlayer(listViewGamesRecord)) {
-                                                                                return const SizedBox.shrink();
-                                                                              }
-                                                                              final enseigne = listViewGamesRecord.enseigneId != null ? enseignesByPath[listViewGamesRecord.enseigneId!.path] : null;
-                                                                              return _buildHomeGameCard(
-                                                                                game: listViewGamesRecord,
-                                                                                enseigne: enseigne,
-                                                                                prizeText: listViewGamesRecord.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(listViewGamesRecord.prizeValue),
-                                                                                endDateText: listViewGamesRecord.endDate != null ? "Jusqu'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}" : "Jusqu'au : -",
-                                                                                onTap: () async {
-                                                                                  await _openGameDetails(listViewGamesRecord);
-                                                                                },
-                                                                              );
-                                                                            },
-                                                                          ),
-                                                                        ),
-                                                                      );
-                                                                    },
-                                                                  );
-                                                                },
-                                                              );
-                                                            },
                                                           ),
                                                         ),
-                                                      ),
+                                                      ],
                                                     ),
-                                                    _buildActiveAnimationsSection(
-                                                      context,
-                                                      leadingGap:
-                                                          _homeSpaceBeforeTitle,
-                                                      titleGap:
-                                                          _homeSpaceAfterTitle,
-                                                    ),
-                                                    Container(
-                                                      width: double.infinity,
-                                                      decoration:
-                                                          const BoxDecoration(),
-                                                      child: Column(
-                                                        mainAxisSize:
-                                                            MainAxisSize.max,
-                                                        crossAxisAlignment:
-                                                            CrossAxisAlignment
-                                                                .stretch,
-                                                        children: _sectionHeader(
-                                                          context,
-                                                          'BIENT\u00D4T FINIS',
-                                                          Builder(
-                                                            builder: (context) {
-                                                              _logHomeQueryBranch(
-                                                                sectionName:
-                                                                    'endingSoon',
-                                                                branchName:
-                                                                    'adult_standard',
-                                                                clauses: [
-                                                                  'hasWinner == false',
-                                                                  'end_date > ${getCurrentTimestamp.toIso8601String()}',
-                                                                  'orderBy end_date asc',
-                                                                ],
-                                                              );
-                                                              final endingSoonController =
-                                                                  _model
-                                                                      .setListViewController4(
-                                                                GamesRecord
-                                                                    .collection
-                                                                    .where(
-                                                                      'hasWinner',
-                                                                      isEqualTo:
-                                                                          false,
-                                                                    )
-                                                                    .where(
-                                                                      'end_date',
-                                                                      isGreaterThan:
-                                                                          getCurrentTimestamp,
-                                                                    )
-                                                                    .orderBy(
-                                                                        'end_date'),
-                                                              );
-                                                              return ListenableBuilder(
-                                                                listenable:
-                                                                    endingSoonController,
+                                                  );
+                                                },
+                                              ),
+                                            );
+                                          },
+                                        );
+                                      },
+                                    ),
+                                  ),
+                                ),
+                              if (!_model.searchActive)
+                                Expanded(
+                                  child: Container(
+                                    decoration: const BoxDecoration(),
+                                    child: Builder(
+                                      builder: (context) {
+                                        if (currentUserUid != '' ||
+                                            isGuestUser) {
+                                          return Builder(
+                                            builder: (context) {
+                                              if (_showsFullGameCatalog) {
+                                                _logHomeUserContext(
+                                                  branchName: 'adult_standard',
+                                                  isMinor: false,
+                                                );
+                                                _runHomeBranchDiagnostics(
+                                                  branchName: 'adult_standard',
+                                                );
+                                                return RefreshIndicator(
+                                                  key: const Key(
+                                                      'RefreshIndicator_967r95af'),
+                                                  onRefresh:
+                                                      _refreshHomeContent,
+                                                  child: SingleChildScrollView(
+                                                    physics:
+                                                        const AlwaysScrollableScrollPhysics(),
+                                                    child: Column(
+                                                      mainAxisSize:
+                                                          MainAxisSize.max,
+                                                      children: [
+                                                        _buildTopDynamicZone(
+                                                            context),
+                                                        _buildRecentWinnersZone(),
+                                                        Container(
+                                                          width:
+                                                              double.infinity,
+                                                          decoration:
+                                                              const BoxDecoration(),
+                                                          child: Column(
+                                                            mainAxisSize:
+                                                                MainAxisSize
+                                                                    .max,
+                                                            crossAxisAlignment:
+                                                                CrossAxisAlignment
+                                                                    .stretch,
+                                                            children:
+                                                                _sectionHeader(
+                                                              context,
+                                                              'JEUX \u00C0 LA UNE',
+                                                              Builder(
                                                                 builder:
-                                                                    (context,
-                                                                        _) {
-                                                                  final endingSoonGames = (endingSoonController
-                                                                              .itemList ??
-                                                                          const <GamesRecord>[])
-                                                                      .where(
-                                                                          _isGameVisibleForPlayer)
-                                                                      .toList();
-                                                                  _logHomeGamesSection(
-                                                                    'bientôt finis',
-                                                                    endingSoonController
-                                                                            .itemList ??
-                                                                        const <GamesRecord>[],
-                                                                    endingSoonGames,
+                                                                    (context) {
+                                                                  _logHomeQueryBranch(
+                                                                    sectionName:
+                                                                        'featured',
+                                                                    branchName:
+                                                                        'adult_standard',
+                                                                    clauses: const [
+                                                                      'hasWinner == false',
+                                                                      'orderBy prize_value desc',
+                                                                    ],
                                                                   );
-                                                                  if (endingSoonController
-                                                                          .itemList !=
-                                                                      null) {
-                                                                    return FutureBuilder<
-                                                                        Map<String,
-                                                                            EnseignesRecord>>(
-                                                                      future:
-                                                                          _getEndingSoonEnseignesForGames(
-                                                                        endingSoonGames,
-                                                                      ),
-                                                                      builder:
-                                                                          (context,
-                                                                              enseignesSnapshot) {
-                                                                        final enseignesByPath =
-                                                                            enseignesSnapshot.data ??
-                                                                                const <String, EnseignesRecord>{};
-                                                                        if (endingSoonGames
-                                                                            .isEmpty) {
-                                                                          return const SizedBox
-                                                                              .shrink();
-                                                                        }
+                                                                  final featuredController =
+                                                                      _model
+                                                                          .setListViewController2(
+                                                                    GamesRecord
+                                                                        .collection
+                                                                        .where(
+                                                                          'hasWinner',
+                                                                          isEqualTo:
+                                                                              false,
+                                                                        )
+                                                                        .orderBy(
+                                                                            'prize_value',
+                                                                            descending:
+                                                                                true),
+                                                                  );
+                                                                  return ListenableBuilder(
+                                                                    listenable:
+                                                                        featuredController,
+                                                                    builder:
+                                                                        (context,
+                                                                            _) {
+                                                                      final featuredGames = (featuredController.itemList ??
+                                                                              const <GamesRecord>[])
+                                                                          .where(
+                                                                              _isGameVisibleForPlayer)
+                                                                          .toList();
+
+                                                                      if (featuredController
+                                                                              .itemList !=
+                                                                          null) {
                                                                         return Container(
                                                                           width:
                                                                               double.infinity,
                                                                           height:
                                                                               AppStyles.gameCardHeight + 8.0,
                                                                           decoration:
-                                                                              const BoxDecoration(
-                                                                            color:
-                                                                                Colors.transparent,
+                                                                              const BoxDecoration(),
+                                                                          child:
+                                                                              _buildFeaturedGamesCarousel(
+                                                                            context,
+                                                                            featuredGames,
+                                                                            'À la une',
                                                                           ),
+                                                                        );
+                                                                      }
+
+                                                                      return FutureBuilder<
+                                                                          Map<String,
+                                                                              EnseignesRecord>>(
+                                                                        future:
+                                                                            _getFeaturedEnseignesForGames(
+                                                                          featuredGames,
+                                                                        ),
+                                                                        builder:
+                                                                            (context,
+                                                                                enseignesSnapshot) {
+                                                                          final enseignesByPath =
+                                                                              enseignesSnapshot.data ?? const <String, EnseignesRecord>{};
+
+                                                                          return Container(
+                                                                            width:
+                                                                                double.infinity,
+                                                                            height:
+                                                                                AppStyles.gameCardHeight + 8.0,
+                                                                            decoration:
+                                                                                const BoxDecoration(),
+                                                                            child:
+                                                                                PagedListView<DocumentSnapshot<Object?>?, GamesRecord>.separated(
+                                                                              pagingController: featuredController,
+                                                                              padding: EdgeInsets.zero,
+                                                                              primary: false,
+                                                                              reverse: false,
+                                                                              scrollDirection: Axis.horizontal,
+                                                                              separatorBuilder: (context, separatorIndex) {
+                                                                                final items = featuredController.itemList ?? const <GamesRecord>[];
+                                                                                final currentItemVisible = separatorIndex < items.length && _isGameVisibleForPlayer(items[separatorIndex]);
+                                                                                final nextItemVisible = separatorIndex + 1 < items.length && _isGameVisibleForPlayer(items[separatorIndex + 1]);
+
+                                                                                if (!currentItemVisible || !nextItemVisible) {
+                                                                                  return const SizedBox.shrink();
+                                                                                }
+
+                                                                                return const SizedBox(width: _homeHorizontalCardGap);
+                                                                              },
+                                                                              builderDelegate: PagedChildBuilderDelegate<GamesRecord>(
+                                                                                // Customize what your widget looks like when it's loading the first page.
+                                                                                firstPageProgressIndicatorBuilder: (_) => _buildHomeCarouselLoading(),
+                                                                                // Customize what your widget looks like when it's loading another page.
+                                                                                newPageProgressIndicatorBuilder: (_) => _buildHomeCarouselLoading(
+                                                                                  message: 'Chargement...',
+                                                                                ),
+                                                                                firstPageErrorIndicatorBuilder: (_) => _buildHomeCarouselError(
+                                                                                  error: featuredController.error,
+                                                                                  onRetry: featuredController.refresh,
+                                                                                ),
+                                                                                newPageErrorIndicatorBuilder: (_) => _buildHomeCarouselError(
+                                                                                  error: featuredController.error,
+                                                                                  onRetry: featuredController.refresh,
+                                                                                ),
+                                                                                noItemsFoundIndicatorBuilder: (_) => const SizedBox(
+                                                                                  height: AppStyles.gameCardHeight,
+                                                                                  child: ListEmptyComponentWidget(
+                                                                                    title: 'Liste vide',
+                                                                                    description: 'Il n\'y a pas de jeux pour le moment',
+                                                                                  ),
+                                                                                ),
+                                                                                itemBuilder: (context, listViewGamesRecord, listViewIndex) {
+                                                                                  if (!_isGameVisibleForPlayer(listViewGamesRecord)) {
+                                                                                    return const SizedBox.shrink();
+                                                                                  }
+                                                                                  final enseigne = listViewGamesRecord.enseigneId != null ? enseignesByPath[listViewGamesRecord.enseigneId!.path] : null;
+                                                                                  return _buildHomeGameCard(
+                                                                                    game: listViewGamesRecord,
+                                                                                    enseigne: enseigne,
+                                                                                    prizeText: listViewGamesRecord.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(listViewGamesRecord.prizeValue),
+                                                                                    endDateText: listViewGamesRecord.endDate != null ? "Jusqu'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}" : "Jusqu'au : -",
+                                                                                    onTap: () async {
+                                                                                      await _openGameDetails(listViewGamesRecord);
+                                                                                    },
+                                                                                  );
+                                                                                },
+                                                                              ),
+                                                                            ),
+                                                                          );
+                                                                        },
+                                                                      );
+                                                                    },
+                                                                  );
+                                                                },
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        ),
+                                                        _buildAdHomeBannerZone(
+                                                            context),
+                                                        _buildReferralGamesZone(
+                                                            context),
+                                                        _buildActiveAnimationsSection(
+                                                          context,
+                                                          leadingGap:
+                                                              _homeSpaceBeforeTitle,
+                                                          titleGap:
+                                                              _homeSpaceAfterTitle,
+                                                        ),
+                                                        Container(
+                                                          width:
+                                                              double.infinity,
+                                                          decoration:
+                                                              const BoxDecoration(),
+                                                          child: Column(
+                                                            mainAxisSize:
+                                                                MainAxisSize
+                                                                    .min,
+                                                            crossAxisAlignment:
+                                                                CrossAxisAlignment
+                                                                    .stretch,
+                                                            children: [
+                                                              ..._sectionHeader(
+                                                                context,
+                                                                'NOUVEAUT\u00C9S',
+                                                                Builder(
+                                                                  builder:
+                                                                      (context) {
+                                                                    _logHomeQueryBranch(
+                                                                      sectionName:
+                                                                          'new',
+                                                                      branchName:
+                                                                          'adult_standard',
+                                                                      clauses: const [
+                                                                        'hasWinner == false',
+                                                                        'orderBy created_time desc',
+                                                                      ],
+                                                                    );
+                                                                    final newGamesController =
+                                                                        _model
+                                                                            .setListViewController3(
+                                                                      GamesRecord
+                                                                          .collection
+                                                                          .where(
+                                                                            'hasWinner',
+                                                                            isEqualTo:
+                                                                                false,
+                                                                          )
+                                                                          .orderBy(
+                                                                              'created_time',
+                                                                              descending: true),
+                                                                    );
+                                                                    return ListenableBuilder(
+                                                                      listenable:
+                                                                          newGamesController,
+                                                                      builder:
+                                                                          (context,
+                                                                              _) {
+                                                                        final newGames = (newGamesController.itemList ??
+                                                                                const <GamesRecord>[])
+                                                                            .where(_isGameVisibleForPlayer)
+                                                                            .toList();
+                                                                        _logHomeGamesSection(
+                                                                          'nouveautés',
+                                                                          newGamesController.itemList ??
+                                                                              const <GamesRecord>[],
+                                                                          newGames,
+                                                                        );
+
+                                                                        if (newGamesController.itemList !=
+                                                                            null) {
+                                                                          return FutureBuilder<
+                                                                              Map<String, EnseignesRecord>>(
+                                                                            future:
+                                                                                _getNewGamesEnseignesForGames(
+                                                                              newGames,
+                                                                            ),
+                                                                            builder:
+                                                                                (context, enseignesSnapshot) {
+                                                                              final enseignesByPath = enseignesSnapshot.data ?? const <String, EnseignesRecord>{};
+                                                                              return Container(
+                                                                                width: double.infinity,
+                                                                                height: AppStyles.gameCardHeight + 8.0,
+                                                                                decoration: const BoxDecoration(
+                                                                                  color: Colors.transparent,
+                                                                                ),
+                                                                                child: ListView.separated(
+                                                                                  padding: EdgeInsets.zero,
+                                                                                  primary: false,
+                                                                                  scrollDirection: Axis.horizontal,
+                                                                                  itemCount: newGames.length,
+                                                                                  separatorBuilder: (_, __) => const SizedBox(width: _homeHorizontalCardGap),
+                                                                                  itemBuilder: (context, index) {
+                                                                                    final game = newGames[index];
+                                                                                    final enseigne = game.enseigneId != null ? enseignesByPath[game.enseigneId!.path] : null;
+                                                                                    return _buildHomeGameCard(
+                                                                                      game: game,
+                                                                                      enseigne: enseigne,
+                                                                                      prizeText: game.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(game.prizeValue),
+                                                                                      endDateText: game.endDate != null ? "Jusqu'au : ${dateTimeFormat('d/M/y', game.endDate, locale: FFLocalizations.of(context).languageCode)}" : "Jusqu'au : -",
+                                                                                      onTap: () async {
+                                                                                        await _openGameDetails(game);
+                                                                                      },
+                                                                                    );
+                                                                                  },
+                                                                                ),
+                                                                              );
+                                                                            },
+                                                                          );
+                                                                        }
+
+                                                                        return FutureBuilder<
+                                                                            Map<String,
+                                                                                EnseignesRecord>>(
+                                                                          future:
+                                                                              _getNewGamesEnseignesForGames(
+                                                                            newGames,
+                                                                          ),
+                                                                          builder:
+                                                                              (context, enseignesSnapshot) {
+                                                                            final enseignesByPath =
+                                                                                enseignesSnapshot.data ?? const <String, EnseignesRecord>{};
+
+                                                                            return Container(
+                                                                              width: double.infinity,
+                                                                              height: AppStyles.gameCardHeight + 8.0,
+                                                                              decoration: const BoxDecoration(
+                                                                                color: Colors.transparent,
+                                                                              ),
+                                                                              child: PagedListView<DocumentSnapshot<Object?>?, GamesRecord>.separated(
+                                                                                pagingController: newGamesController,
+                                                                                padding: EdgeInsets.zero,
+                                                                                primary: false,
+                                                                                reverse: false,
+                                                                                scrollDirection: Axis.horizontal,
+                                                                                separatorBuilder: (context, separatorIndex) {
+                                                                                  final items = newGamesController.itemList ?? const <GamesRecord>[];
+                                                                                  final currentItemVisible = separatorIndex < items.length && _isGameVisibleForPlayer(items[separatorIndex]);
+                                                                                  final nextItemVisible = separatorIndex + 1 < items.length && _isGameVisibleForPlayer(items[separatorIndex + 1]);
+
+                                                                                  if (!currentItemVisible || !nextItemVisible) {
+                                                                                    return const SizedBox.shrink();
+                                                                                  }
+
+                                                                                  return const SizedBox(width: _homeHorizontalCardGap);
+                                                                                },
+                                                                                builderDelegate: PagedChildBuilderDelegate<GamesRecord>(
+                                                                                  // Customize what your widget looks like when it's loading the first page.
+                                                                                  firstPageProgressIndicatorBuilder: (_) => _buildHomeCarouselLoading(),
+                                                                                  // Customize what your widget looks like when it's loading another page.
+                                                                                  newPageProgressIndicatorBuilder: (_) => _buildHomeCarouselLoading(
+                                                                                    message: 'Chargement...',
+                                                                                  ),
+                                                                                  firstPageErrorIndicatorBuilder: (_) => _buildHomeCarouselError(
+                                                                                    error: newGamesController.error,
+                                                                                    onRetry: newGamesController.refresh,
+                                                                                  ),
+                                                                                  newPageErrorIndicatorBuilder: (_) => _buildHomeCarouselError(
+                                                                                    error: newGamesController.error,
+                                                                                    onRetry: newGamesController.refresh,
+                                                                                  ),
+                                                                                  noItemsFoundIndicatorBuilder: (_) => const ListEmptyComponentWidget(
+                                                                                    title: 'Aucune nouveaut\u00E9',
+                                                                                    description: 'Votre liste est actuellement vide',
+                                                                                  ),
+                                                                                  itemBuilder: (context, listViewGamesRecord, listViewIndex) {
+                                                                                    if (!_isGameVisibleForPlayer(listViewGamesRecord)) {
+                                                                                      return const SizedBox.shrink();
+                                                                                    }
+
+                                                                                    final enseigne = listViewGamesRecord.enseigneId != null ? enseignesByPath[listViewGamesRecord.enseigneId!.path] : null;
+
+                                                                                    return _buildHomeGameCard(
+                                                                                      game: listViewGamesRecord,
+                                                                                      enseigne: enseigne,
+                                                                                      prizeText: listViewGamesRecord.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(listViewGamesRecord.prizeValue),
+                                                                                      endDateText: listViewGamesRecord.endDate != null ? "Jusqu'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}" : "Jusqu'au : -",
+                                                                                      onTap: () async {
+                                                                                        await _openGameDetails(listViewGamesRecord);
+                                                                                      },
+                                                                                    );
+                                                                                  },
+                                                                                ),
+                                                                              ),
+                                                                            );
+                                                                          },
+                                                                        );
+                                                                      },
+                                                                    );
+                                                                  },
+                                                                ),
+                                                              ),
+                                                              // Order (27/10/2026): Nouveautés, then Bientôt finis.
+                                                              Container(
+                                                                width: double
+                                                                    .infinity,
+                                                                decoration:
+                                                                    const BoxDecoration(),
+                                                                child: Column(
+                                                                  mainAxisSize:
+                                                                      MainAxisSize
+                                                                          .max,
+                                                                  crossAxisAlignment:
+                                                                      CrossAxisAlignment
+                                                                          .stretch,
+                                                                  children:
+                                                                      _sectionHeader(
+                                                                    context,
+                                                                    'BIENT\u00D4T FINIS',
+                                                                    Builder(
+                                                                      builder:
+                                                                          (context) {
+                                                                        _logHomeQueryBranch(
+                                                                          sectionName:
+                                                                              'endingSoon',
+                                                                          branchName:
+                                                                              'adult_standard',
+                                                                          clauses: [
+                                                                            'hasWinner == false',
+                                                                            'end_date > ${_homeGamesQueryStart.toIso8601String()}',
+                                                                            'orderBy end_date asc',
+                                                                          ],
+                                                                        );
+                                                                        final endingSoonController =
+                                                                            _model.setListViewController4(
+                                                                          GamesRecord
+                                                                              .collection
+                                                                              .where(
+                                                                                'hasWinner',
+                                                                                isEqualTo: false,
+                                                                              )
+                                                                              .where(
+                                                                                'end_date',
+                                                                                isGreaterThan: _homeGamesQueryStart,
+                                                                              )
+                                                                              .orderBy('end_date'),
+                                                                        );
+                                                                        return ListenableBuilder(
+                                                                          listenable:
+                                                                              endingSoonController,
+                                                                          builder:
+                                                                              (context, _) {
+                                                                            final endingSoonGames =
+                                                                                (endingSoonController.itemList ?? const <GamesRecord>[]).where(_isGameVisibleForPlayer).toList();
+                                                                            _logHomeGamesSection(
+                                                                              'bientôt finis',
+                                                                              endingSoonController.itemList ?? const <GamesRecord>[],
+                                                                              endingSoonGames,
+                                                                            );
+                                                                            if (endingSoonController.itemList !=
+                                                                                null) {
+                                                                              return FutureBuilder<Map<String, EnseignesRecord>>(
+                                                                                future: _getEndingSoonEnseignesForGames(
+                                                                                  endingSoonGames,
+                                                                                ),
+                                                                                builder: (context, enseignesSnapshot) {
+                                                                                  final enseignesByPath = enseignesSnapshot.data ?? const <String, EnseignesRecord>{};
+                                                                                  if (endingSoonGames.isEmpty) {
+                                                                                    return const SizedBox.shrink();
+                                                                                  }
+                                                                                  return Container(
+                                                                                    width: double.infinity,
+                                                                                    height: AppStyles.gameCardHeight + 8.0,
+                                                                                    decoration: const BoxDecoration(
+                                                                                      color: Colors.transparent,
+                                                                                    ),
+                                                                                    child: ListView.separated(
+                                                                                      padding: EdgeInsets.zero,
+                                                                                      primary: false,
+                                                                                      scrollDirection: Axis.horizontal,
+                                                                                      itemCount: endingSoonGames.length,
+                                                                                      separatorBuilder: (_, __) => const SizedBox(width: _homeHorizontalCardGap),
+                                                                                      itemBuilder: (context, index) {
+                                                                                        final game = endingSoonGames[index];
+                                                                                        final enseigne = game.enseigneId != null ? enseignesByPath[game.enseigneId!.path] : null;
+                                                                                        return _buildHomeGameCard(
+                                                                                          game: game,
+                                                                                          enseigne: enseigne,
+                                                                                          prizeText: game.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(game.prizeValue),
+                                                                                          endDateText: game.endDate != null ? "Jusqu'au : ${dateTimeFormat('d/M/y', game.endDate, locale: FFLocalizations.of(context).languageCode)}" : "Jusqu'au : -",
+                                                                                          onTap: () async {
+                                                                                            await _openGameDetails(game);
+                                                                                          },
+                                                                                        );
+                                                                                      },
+                                                                                    ),
+                                                                                  );
+                                                                                },
+                                                                              );
+                                                                            }
+                                                                            return FutureBuilder<Map<String, EnseignesRecord>>(
+                                                                              future: _getEndingSoonEnseignesForGames(
+                                                                                endingSoonGames,
+                                                                              ),
+                                                                              builder: (context, enseignesSnapshot) {
+                                                                                final enseignesByPath = enseignesSnapshot.data ?? const <String, EnseignesRecord>{};
+
+                                                                                return Container(
+                                                                                  width: double.infinity,
+                                                                                  height: AppStyles.gameCardHeight + 8.0,
+                                                                                  decoration: const BoxDecoration(
+                                                                                    color: Colors.transparent,
+                                                                                  ),
+                                                                                  child: PagedListView<DocumentSnapshot<Object?>?, GamesRecord>.separated(
+                                                                                    pagingController: endingSoonController,
+                                                                                    padding: EdgeInsets.zero,
+                                                                                    primary: false,
+                                                                                    reverse: false,
+                                                                                    scrollDirection: Axis.horizontal,
+                                                                                    separatorBuilder: (_, __) => const SizedBox(width: 10.0),
+                                                                                    builderDelegate: PagedChildBuilderDelegate<GamesRecord>(
+                                                                                      // Customize what your widget looks like when it's loading the first page.
+                                                                                      firstPageProgressIndicatorBuilder: (_) => _buildHomeCarouselLoading(),
+                                                                                      // Customize what your widget looks like when it's loading another page.
+                                                                                      newPageProgressIndicatorBuilder: (_) => _buildHomeCarouselLoading(
+                                                                                        message: 'Chargement...',
+                                                                                      ),
+                                                                                      firstPageErrorIndicatorBuilder: (_) => _buildHomeCarouselError(
+                                                                                        error: endingSoonController.error,
+                                                                                        onRetry: endingSoonController.refresh,
+                                                                                      ),
+                                                                                      newPageErrorIndicatorBuilder: (_) => _buildHomeCarouselError(
+                                                                                        error: endingSoonController.error,
+                                                                                        onRetry: endingSoonController.refresh,
+                                                                                      ),
+                                                                                      noItemsFoundIndicatorBuilder: (_) => const ListEmptyComponentWidget(
+                                                                                        title: 'Aucun jeux',
+                                                                                        description: ' ',
+                                                                                      ),
+                                                                                      itemBuilder: (context, listViewGamesRecord, listViewIndex) {
+                                                                                        final enseigne = listViewGamesRecord.enseigneId != null ? enseignesByPath[listViewGamesRecord.enseigneId!.path] : null;
+                                                                                        return _buildHomeGameCard(
+                                                                                          game: listViewGamesRecord,
+                                                                                          enseigne: enseigne,
+                                                                                          prizeText: listViewGamesRecord.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(listViewGamesRecord.prizeValue),
+                                                                                          endDateText: listViewGamesRecord.endDate != null ? "Jusqu'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}" : "Jusqu'au : -",
+                                                                                          onTap: () async {
+                                                                                            await _openGameDetails(listViewGamesRecord);
+                                                                                          },
+                                                                                        );
+                                                                                      },
+                                                                                    ),
+                                                                                  ),
+                                                                                );
+                                                                              },
+                                                                            );
+                                                                          },
+                                                                        );
+                                                                      },
+                                                                    ),
+                                                                  ),
+                                                                ),
+                                                              ),
+                                                              KeyedSubtree(
+                                                                key:
+                                                                    _bonusFideliteSectionKey,
+                                                                child:
+                                                                    _buildBonusGamesZone(),
+                                                              ),
+                                                              ..._sectionHeader(
+                                                                context,
+                                                                'JEUX TERMIN\u00C9S',
+                                                                StreamBuilder<
+                                                                    List<
+                                                                        GamesRecord>>(
+                                                                  stream:
+                                                                      _recentlyEndedGamesStream,
+                                                                  builder: (context,
+                                                                      snapshot) {
+                                                                    if (snapshot
+                                                                        .hasError) {
+                                                                      return _buildHomeCarouselError(
+                                                                        error: snapshot
+                                                                            .error,
+                                                                        onRetry:
+                                                                            () =>
+                                                                                safeSetState(() {}),
+                                                                      );
+                                                                    }
+                                                                    if (!snapshot
+                                                                        .hasData) {
+                                                                      return _buildHomeCarouselLoading();
+                                                                    }
+                                                                    _markHomeDataReady(
+                                                                      itemCount:
+                                                                          snapshot.data?.length ??
+                                                                              0,
+                                                                    );
+                                                                    final now =
+                                                                        getCurrentTimestamp;
+                                                                    final recentlyEndedGames = snapshot
+                                                                        .data!
+                                                                        .where((g) =>
+                                                                            isRecentlyEndedGameVisibleForPlayer(
+                                                                              data: g.snapshotData,
+                                                                              endDate: g.endDate,
+                                                                              now: now,
+                                                                            ))
+                                                                        .toList();
+
+                                                                    return StreamBuilder<
+                                                                        QuerySnapshot<
+                                                                            Map<String,
+                                                                                dynamic>>>(
+                                                                      stream:
+                                                                          _finishedAnimationsStream,
+                                                                      builder:
+                                                                          (context,
+                                                                              animationsSnapshot) {
+                                                                        if (animationsSnapshot
+                                                                            .hasError) {
+                                                                          return _buildHomeCarouselError(
+                                                                            error:
+                                                                                animationsSnapshot.error,
+                                                                            onRetry: () =>
+                                                                                safeSetState(() {}),
+                                                                          );
+                                                                        }
+                                                                        if (!animationsSnapshot
+                                                                            .hasData) {
+                                                                          return _buildHomeCarouselLoading(
+                                                                            message:
+                                                                                'Chargement...',
+                                                                          );
+                                                                        }
+
+                                                                        final thirtyDaysAgo =
+                                                                            now.subtract(
+                                                                          const Duration(
+                                                                              days: 30),
+                                                                        );
+                                                                        final recentEndedAnimations = animationsSnapshot
+                                                                            .data!
+                                                                            .docs
+                                                                            .where((doc) {
+                                                                          final data =
+                                                                              doc.data();
+                                                                          final endDate =
+                                                                              _readAnimationDate(
+                                                                            data,
+                                                                            'end_date',
+                                                                          );
+                                                                          if (endDate ==
+                                                                              null) {
+                                                                            return false;
+                                                                          }
+                                                                          return !endDate.isAfter(now) &&
+                                                                              endDate.isAfter(thirtyDaysAgo);
+                                                                        }).toList();
+
+                                                                        final finishedItems = <Map<
+                                                                            String,
+                                                                            dynamic>>[
+                                                                          ...recentlyEndedGames
+                                                                              .map(
+                                                                            (game) =>
+                                                                                {
+                                                                              'type': 'game',
+                                                                              'endDate': game.endDate,
+                                                                              'game': game,
+                                                                            },
+                                                                          ),
+                                                                          ...recentEndedAnimations
+                                                                              .map(
+                                                                            (animation) =>
+                                                                                {
+                                                                              'type': 'animation',
+                                                                              'endDate': _readAnimationDate(
+                                                                                animation.data(),
+                                                                                'end_date',
+                                                                              ),
+                                                                              'animation': animation,
+                                                                            },
+                                                                          ),
+                                                                        ]..sort((a,
+                                                                              b) {
+                                                                            final aDate =
+                                                                                a['endDate'] as DateTime? ?? DateTime.fromMillisecondsSinceEpoch(0);
+                                                                            final bDate =
+                                                                                b['endDate'] as DateTime? ?? DateTime.fromMillisecondsSinceEpoch(0);
+                                                                            return bDate.compareTo(aDate);
+                                                                          });
+
+                                                                        if (finishedItems
+                                                                            .isEmpty) {
+                                                                          return const SizedBox(
+                                                                            height:
+                                                                                AppStyles.finishedGameListHeight,
+                                                                            child:
+                                                                                ListEmptyComponentWidget(
+                                                                              title: 'Aucun jeu termin\u00E9',
+                                                                              description: ' ',
+                                                                            ),
+                                                                          );
+                                                                        }
+
+                                                                        return SizedBox(
+                                                                          width:
+                                                                              double.infinity,
+                                                                          height:
+                                                                              AppStyles.finishedGameListHeight,
                                                                           child:
                                                                               ListView.separated(
                                                                             padding:
@@ -2719,20 +3561,91 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                             scrollDirection:
                                                                                 Axis.horizontal,
                                                                             itemCount:
-                                                                                endingSoonGames.length,
+                                                                                finishedItems.length,
                                                                             separatorBuilder: (_, __) =>
-                                                                                const SizedBox(width: _homeHorizontalCardGap),
+                                                                                const SizedBox(width: 10.0),
                                                                             itemBuilder:
-                                                                                (context, index) {
-                                                                              final game = endingSoonGames[index];
-                                                                              final enseigne = game.enseigneId != null ? enseignesByPath[game.enseigneId!.path] : null;
-                                                                              return _buildHomeGameCard(
-                                                                                game: game,
-                                                                                enseigne: enseigne,
-                                                                                prizeText: game.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(game.prizeValue),
-                                                                                endDateText: game.endDate != null ? "Jusqu'au : ${dateTimeFormat('d/M/y', game.endDate, locale: FFLocalizations.of(context).languageCode)}" : "Jusqu'au : -",
-                                                                                onTap: () async {
-                                                                                  await _openGameDetails(game);
+                                                                                (context, idx) {
+                                                                              final item = finishedItems[idx];
+                                                                              if (item['type'] == 'game') {
+                                                                                final game = item['game'] as GamesRecord;
+                                                                                return FutureBuilder<EnseignesRecord>(
+                                                                                  future: _getCachedEnseigneFuture(game.enseigneId!),
+                                                                                  builder: (context, enseigneSnapshot) {
+                                                                                    final enseigne = enseigneSnapshot.data;
+                                                                                    // "Lots attribués" only once an attribution is confirmed on the game.
+                                                                                    final finishedBadgeText = finishedGameStatusText(game.snapshotData);
+                                                                                    final finishedInfoText = finishedBadgeText;
+                                                                                    final finishedEndDateText = gameCardEndDateText(
+                                                                                      endDate: game.endDate,
+                                                                                      finished: true,
+                                                                                      format: (d) => dateTimeFormat('d/M/y', d, locale: FFLocalizations.of(context).languageCode),
+                                                                                    );
+                                                                                    if (game.mainPrizeWinner == null) {
+                                                                                      return _buildHomeGameCard(
+                                                                                        game: game,
+                                                                                        enseigne: enseigne,
+                                                                                        prizeText: game.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(game.prizeValue),
+                                                                                        endDateText: finishedEndDateText,
+                                                                                        badgeText: finishedBadgeText,
+                                                                                        isFinished: true,
+                                                                                        fitContent: true,
+                                                                                        finishedInfoText: finishedInfoText,
+                                                                                        imageHeight: AppStyles.finishedGameImageHeight,
+                                                                                        onTap: () async {
+                                                                                          await _openGameDetails(game);
+                                                                                        },
+                                                                                      );
+                                                                                    }
+                                                                                    return FutureBuilder<UsersRecord?>(
+                                                                                      future: fetchWinnerUserIfNeeded(
+                                                                                        gameData: game.snapshotData,
+                                                                                        winnerRef: game.mainPrizeWinner,
+                                                                                      ),
+                                                                                      builder: (context, winnerSnapshot) {
+                                                                                        final winner = winnerSnapshot.data;
+                                                                                        final winnerLabel = buildWinnerLabelFromSources(
+                                                                                          gameData: game.snapshotData,
+                                                                                          user: winner,
+                                                                                          fallback: 'Gagnant annonc\u00E9',
+                                                                                        );
+                                                                                        return _buildHomeGameCard(
+                                                                                          game: game,
+                                                                                          enseigne: enseigne,
+                                                                                          prizeText: game.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(game.prizeValue),
+                                                                                          endDateText: finishedEndDateText,
+                                                                                          badgeText: finishedBadgeText,
+                                                                                          winnerText: winnerLabel,
+                                                                                          winnerMaxLines: 1,
+                                                                                          isFinished: true,
+                                                                                          fitContent: true,
+                                                                                          finishedInfoText: finishedInfoText,
+                                                                                          imageHeight: AppStyles.finishedGameImageHeight,
+                                                                                          onTap: () async {
+                                                                                            await _openGameDetails(game);
+                                                                                          },
+                                                                                        );
+                                                                                      },
+                                                                                    );
+                                                                                  },
+                                                                                );
+                                                                              }
+
+                                                                              final animation = item['animation'] as QueryDocumentSnapshot<Map<String, dynamic>>;
+                                                                              final animationData = animation.data();
+                                                                              return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                                                                                stream: _publicWinnerStream(animation.id),
+                                                                                builder: (context, winnerSnapshot) {
+                                                                                  final winnerData = winnerSnapshot.data?.data() ?? const <String, dynamic>{};
+                                                                                  final winnerLabel = (winnerData['label'] as String? ?? '').trim();
+                                                                                  return _buildFinishedAnimationHomeCard(
+                                                                                    context,
+                                                                                    animationId: animation.id,
+                                                                                    name: _readAnimationText(animationData, 'name').isNotEmpty ? _readAnimationText(animationData, 'name') : 'Animation',
+                                                                                    coverImage: _readAnimationText(animationData, 'cover_image'),
+                                                                                    endDate: _readAnimationDate(animationData, 'end_date'),
+                                                                                    winnerText: winnerLabel,
+                                                                                  );
                                                                                 },
                                                                               );
                                                                             },
@@ -2740,146 +3653,346 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                         );
                                                                       },
                                                                     );
-                                                                  }
-                                                                  return FutureBuilder<
-                                                                      Map<String,
-                                                                          EnseignesRecord>>(
-                                                                    future:
-                                                                        _getEndingSoonEnseignesForGames(
-                                                                      endingSoonGames,
-                                                                    ),
-                                                                    builder:
-                                                                        (context,
-                                                                            enseignesSnapshot) {
-                                                                      final enseignesByPath = enseignesSnapshot
-                                                                              .data ??
-                                                                          const <String,
-                                                                              EnseignesRecord>{};
-
-                                                                      return Container(
-                                                                        width: double
-                                                                            .infinity,
-                                                                        height: AppStyles.gameCardHeight +
-                                                                            8.0,
-                                                                        decoration:
-                                                                            const BoxDecoration(
-                                                                          color:
-                                                                              Colors.transparent,
-                                                                        ),
-                                                                        child: PagedListView<
-                                                                            DocumentSnapshot<Object?>?,
-                                                                            GamesRecord>.separated(
-                                                                          pagingController:
-                                                                              endingSoonController,
-                                                                          padding:
-                                                                              EdgeInsets.zero,
-                                                                          primary:
-                                                                              false,
-                                                                          reverse:
-                                                                              false,
-                                                                          scrollDirection:
-                                                                              Axis.horizontal,
-                                                                          separatorBuilder: (_, __) =>
-                                                                              const SizedBox(width: 10.0),
-                                                                          builderDelegate:
-                                                                              PagedChildBuilderDelegate<GamesRecord>(
-                                                                            // Customize what your widget looks like when it's loading the first page.
-                                                                            firstPageProgressIndicatorBuilder: (_) =>
-                                                                                _buildHomeCarouselLoading(),
-                                                                            // Customize what your widget looks like when it's loading another page.
-                                                                            newPageProgressIndicatorBuilder: (_) =>
-                                                                                _buildHomeCarouselLoading(
-                                                                              message: 'Chargement...',
-                                                                            ),
-                                                                            firstPageErrorIndicatorBuilder: (_) =>
-                                                                                _buildHomeCarouselError(
-                                                                              error: endingSoonController.error,
-                                                                              onRetry: endingSoonController.refresh,
-                                                                            ),
-                                                                            newPageErrorIndicatorBuilder: (_) =>
-                                                                                _buildHomeCarouselError(
-                                                                              error: endingSoonController.error,
-                                                                              onRetry: endingSoonController.refresh,
-                                                                            ),
-                                                                            noItemsFoundIndicatorBuilder: (_) =>
-                                                                                const ListEmptyComponentWidget(
-                                                                              title: 'Aucun jeux',
-                                                                              description: ' ',
-                                                                            ),
-                                                                            itemBuilder: (context,
-                                                                                listViewGamesRecord,
-                                                                                listViewIndex) {
-                                                                              final enseigne = listViewGamesRecord.enseigneId != null ? enseignesByPath[listViewGamesRecord.enseigneId!.path] : null;
-                                                                              return _buildHomeGameCard(
-                                                                                game: listViewGamesRecord,
-                                                                                enseigne: enseigne,
-                                                                                prizeText: listViewGamesRecord.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(listViewGamesRecord.prizeValue),
-                                                                                endDateText: listViewGamesRecord.endDate != null ? "Jusqu'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}" : "Jusqu'au : -",
-                                                                                onTap: () async {
-                                                                                  await _openGameDetails(listViewGamesRecord);
-                                                                                },
-                                                                              );
-                                                                            },
-                                                                          ),
-                                                                        ),
-                                                                      );
-                                                                    },
-                                                                  );
-                                                                },
-                                                              );
-                                                            },
+                                                                  },
+                                                                ),
+                                                              ),
+                                                              _buildMerchantReferralZone(
+                                                                  context),
+                                                              _buildAdHomeReferralBannerZone(
+                                                                  context),
+                                                            ],
                                                           ),
                                                         ),
-                                                      ),
+                                                      ],
                                                     ),
-                                                    Container(
-                                                      width: double.infinity,
-                                                      decoration:
-                                                          const BoxDecoration(),
-                                                      child: Column(
-                                                        mainAxisSize:
-                                                            MainAxisSize.min,
-                                                        crossAxisAlignment:
-                                                            CrossAxisAlignment
-                                                                .stretch,
-                                                        children: [
-                                                          ..._sectionHeader(
-                                                            context,
-                                                            'NOUVEAUT\u00C9S',
-                                                            Builder(
-                                                            builder: (context) {
-                                                              _logHomeQueryBranch(
-                                                                sectionName:
-                                                                    'new',
-                                                                branchName:
-                                                                    'adult_standard',
-                                                                clauses: const [
-                                                                  'hasWinner == false',
-                                                                  'orderBy created_time desc',
-                                                                ],
-                                                              );
-                                                              final newGamesController =
-                                                                  _model
-                                                                      .setListViewController3(
-                                                                GamesRecord
-                                                                    .collection
-                                                                    .where(
-                                                                      'hasWinner',
-                                                                      isEqualTo:
-                                                                          false,
-                                                                    )
-                                                                    .orderBy(
-                                                                        'created_time',
-                                                                        descending:
-                                                                            true),
-                                                              );
-                                                              return ListenableBuilder(
-                                                                listenable:
-                                                                    newGamesController,
-                                                                builder:
+                                                  ),
+                                                );
+                                              } else {
+                                                _logHomeUserContext(
+                                                  branchName: 'minor_filtered',
+                                                  isMinor: true,
+                                                );
+                                                _runHomeBranchDiagnostics(
+                                                  branchName: 'minor_filtered',
+                                                );
+                                                return SingleChildScrollView(
+                                                  child: Column(
+                                                    mainAxisSize:
+                                                        MainAxisSize.max,
+                                                    children: [
+                                                      _buildActiveAnimationsSection(
+                                                        context,
+                                                        restrictToAdultSafe:
+                                                            true,
+                                                      ),
+                                                      Container(
+                                                        width: double.infinity,
+                                                        decoration:
+                                                            const BoxDecoration(),
+                                                        child: Column(
+                                                          mainAxisSize:
+                                                              MainAxisSize.max,
+                                                          crossAxisAlignment:
+                                                              CrossAxisAlignment
+                                                                  .stretch,
+                                                          children: [
+                                                            Padding(
+                                                              padding:
+                                                                  const EdgeInsetsDirectional
+                                                                      .fromSTEB(
+                                                                      _homeSectionTitleLeftInset,
+                                                                      0.0,
+                                                                      0.0,
+                                                                      16.0),
+                                                              child: Text(
+                                                                'JEUX \u00C0 LA UNE',
+                                                                style: FlutterFlowTheme.of(
+                                                                        context)
+                                                                    .titleLarge
+                                                                    .override(
+                                                                      font: GoogleFonts
+                                                                          .interTight(
+                                                                        fontWeight: FlutterFlowTheme.of(context)
+                                                                            .titleLarge
+                                                                            .fontWeight,
+                                                                        fontStyle: FlutterFlowTheme.of(context)
+                                                                            .titleLarge
+                                                                            .fontStyle,
+                                                                      ),
+                                                                      fontSize:
+                                                                          20.0,
+                                                                      letterSpacing:
+                                                                          0.0,
+                                                                      fontWeight: FlutterFlowTheme.of(
+                                                                              context)
+                                                                          .titleLarge
+                                                                          .fontWeight,
+                                                                      fontStyle: FlutterFlowTheme.of(
+                                                                              context)
+                                                                          .titleLarge
+                                                                          .fontStyle,
+                                                                    ),
+                                                              ),
+                                                            ),
+                                                            Container(
+                                                              width: double
+                                                                  .infinity,
+                                                              height: AppStyles
+                                                                  .gameCardHeight,
+                                                              decoration:
+                                                                  const BoxDecoration(),
+                                                              child: PagedListView<
+                                                                  DocumentSnapshot<
+                                                                      Object?>?,
+                                                                  GamesRecord>.separated(
+                                                                // Branch réelle mineur: Firestore exclut les jeux
+                                                                // `prohibited_for_minors != false` et les champs absents.
+                                                                pagingController:
+                                                                    _model
+                                                                        .setListViewController5(
+                                                                  GamesRecord
+                                                                      .collection
+                                                                      .where(
+                                                                        'hasWinner',
+                                                                        isEqualTo:
+                                                                            false,
+                                                                      )
+                                                                      .where(
+                                                                        'prohibited_for_minors',
+                                                                        isEqualTo:
+                                                                            false,
+                                                                      )
+                                                                      .orderBy(
+                                                                          'prize_value',
+                                                                          descending:
+                                                                              true),
+                                                                ),
+                                                                padding:
+                                                                    EdgeInsets
+                                                                        .zero,
+                                                                primary: false,
+                                                                reverse: false,
+                                                                scrollDirection:
+                                                                    Axis.horizontal,
+                                                                separatorBuilder:
                                                                     (context,
-                                                                        _) {
-                                                                  final newGames = (newGamesController
+                                                                        separatorIndex) {
+                                                                  final items = _model
+                                                                          .listViewPagingController5
+                                                                          ?.itemList ??
+                                                                      const <GamesRecord>[];
+                                                                  final currentItemVisible = separatorIndex <
+                                                                          items
+                                                                              .length &&
+                                                                      _isGameVisibleForPlayer(
+                                                                          items[
+                                                                              separatorIndex]);
+                                                                  final nextItemVisible = separatorIndex +
+                                                                              1 <
+                                                                          items
+                                                                              .length &&
+                                                                      _isGameVisibleForPlayer(items[
+                                                                          separatorIndex +
+                                                                              1]);
+
+                                                                  if (!currentItemVisible ||
+                                                                      !nextItemVisible) {
+                                                                    return const SizedBox
+                                                                        .shrink();
+                                                                  }
+
+                                                                  return const SizedBox(
+                                                                      width:
+                                                                          _homeHorizontalCardGap);
+                                                                },
+                                                                builderDelegate:
+                                                                    PagedChildBuilderDelegate<
+                                                                        GamesRecord>(
+                                                                  // Customize what your widget looks like when it's loading the first page.
+                                                                  firstPageProgressIndicatorBuilder:
+                                                                      (_) =>
+                                                                          _buildHomeCarouselLoading(),
+                                                                  // Customize what your widget looks like when it's loading another page.
+                                                                  newPageProgressIndicatorBuilder:
+                                                                      (_) =>
+                                                                          _buildHomeCarouselLoading(
+                                                                    message:
+                                                                        'Chargement...',
+                                                                  ),
+                                                                  firstPageErrorIndicatorBuilder:
+                                                                      (_) =>
+                                                                          _buildHomeCarouselError(
+                                                                    error: _model
+                                                                        .listViewPagingController5
+                                                                        ?.error,
+                                                                    onRetry: () => _model
+                                                                        .listViewPagingController5
+                                                                        ?.refresh(),
+                                                                  ),
+                                                                  newPageErrorIndicatorBuilder:
+                                                                      (_) =>
+                                                                          _buildHomeCarouselError(
+                                                                    error: _model
+                                                                        .listViewPagingController5
+                                                                        ?.error,
+                                                                    onRetry: () => _model
+                                                                        .listViewPagingController5
+                                                                        ?.refresh(),
+                                                                  ),
+                                                                  noItemsFoundIndicatorBuilder:
+                                                                      (_) =>
+                                                                          const SizedBox(
+                                                                    height: AppStyles
+                                                                        .gameCardHeight,
+                                                                    child:
+                                                                        ListEmptyComponentWidget(
+                                                                      title:
+                                                                          'Liste vide',
+                                                                      description:
+                                                                          'Il n\'y a pas de jeux pour le moment',
+                                                                    ),
+                                                                  ),
+                                                                  itemBuilder:
+                                                                      (context,
+                                                                          _,
+                                                                          listViewIndex) {
+                                                                    final listViewGamesRecord = _model
+                                                                        .listViewPagingController5!
+                                                                        .itemList![listViewIndex];
+                                                                    if (!_isGameVisibleForPlayer(
+                                                                        listViewGamesRecord)) {
+                                                                      return const SizedBox
+                                                                          .shrink();
+                                                                    }
+                                                                    return FutureBuilder<
+                                                                        EnseignesRecord>(
+                                                                      future: _getCachedEnseigneFuture(
+                                                                          listViewGamesRecord
+                                                                              .enseigneId!),
+                                                                      builder:
+                                                                          (context,
+                                                                              enseigneSnapshot) {
+                                                                        final enseigne =
+                                                                            enseigneSnapshot.data;
+                                                                        return _buildHomeGameCard(
+                                                                          game:
+                                                                              listViewGamesRecord,
+                                                                          enseigne:
+                                                                              enseigne,
+                                                                          prizeText: listViewGamesRecord.prizeValue == 0
+                                                                              ? 'Gains instantan\u00E9s'
+                                                                              : _formatEuroAmount(listViewGamesRecord.prizeValue),
+                                                                          endDateText: listViewGamesRecord.endDate != null
+                                                                              ? "Jusqu'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}"
+                                                                              : "Jusqu'au : -",
+                                                                          onTap:
+                                                                              () async {
+                                                                            await _openGameDetails(listViewGamesRecord);
+                                                                          },
+                                                                        );
+                                                                      },
+                                                                    );
+                                                                  },
+                                                                ),
+                                                              ),
+                                                            ),
+                                                          ],
+                                                        ),
+                                                      ),
+                                                      _buildAdHomeBannerZone(
+                                                          context),
+                                                      Container(
+                                                        width: double.infinity,
+                                                        decoration:
+                                                            const BoxDecoration(),
+                                                        child: Column(
+                                                          mainAxisSize:
+                                                              MainAxisSize.max,
+                                                          crossAxisAlignment:
+                                                              CrossAxisAlignment
+                                                                  .stretch,
+                                                          children: [
+                                                            Padding(
+                                                              padding:
+                                                                  const EdgeInsetsDirectional
+                                                                      .fromSTEB(
+                                                                      _homeSectionTitleLeftInset,
+                                                                      0.0,
+                                                                      0.0,
+                                                                      16.0),
+                                                              child: Text(
+                                                                'NOUVEAUT\u00C9S',
+                                                                style: FlutterFlowTheme.of(
+                                                                        context)
+                                                                    .titleLarge
+                                                                    .override(
+                                                                      font: GoogleFonts
+                                                                          .interTight(
+                                                                        fontWeight: FlutterFlowTheme.of(context)
+                                                                            .titleLarge
+                                                                            .fontWeight,
+                                                                        fontStyle: FlutterFlowTheme.of(context)
+                                                                            .titleLarge
+                                                                            .fontStyle,
+                                                                      ),
+                                                                      letterSpacing:
+                                                                          0.0,
+                                                                      fontWeight: FlutterFlowTheme.of(
+                                                                              context)
+                                                                          .titleLarge
+                                                                          .fontWeight,
+                                                                      fontStyle: FlutterFlowTheme.of(
+                                                                              context)
+                                                                          .titleLarge
+                                                                          .fontStyle,
+                                                                    ),
+                                                              ),
+                                                            ),
+                                                            Container(
+                                                              width: double
+                                                                  .infinity,
+                                                              height: AppStyles
+                                                                  .gameCardHeight,
+                                                              decoration:
+                                                                  const BoxDecoration(
+                                                                color: Colors
+                                                                    .transparent,
+                                                              ),
+                                                              child: Builder(
+                                                                builder:
+                                                                    (context) {
+                                                                  _logHomeQueryBranch(
+                                                                    sectionName:
+                                                                        'new',
+                                                                    branchName:
+                                                                        'minor_filtered',
+                                                                    clauses: const [
+                                                                      'hasWinner == false',
+                                                                      'prohibited_for_minors == false',
+                                                                      'orderBy created_time desc',
+                                                                    ],
+                                                                  );
+                                                                  final newController =
+                                                                      _model
+                                                                          .setListViewController6(
+                                                                    GamesRecord
+                                                                        .collection
+                                                                        .where(
+                                                                          'hasWinner',
+                                                                          isEqualTo:
+                                                                              false,
+                                                                        )
+                                                                        .where(
+                                                                          'prohibited_for_minors',
+                                                                          isEqualTo:
+                                                                              false,
+                                                                        )
+                                                                        .orderBy(
+                                                                            'created_time',
+                                                                            descending:
+                                                                                true),
+                                                                  );
+                                                                  final visibleGames = (newController
                                                                               .itemList ??
                                                                           const <GamesRecord>[])
                                                                       .where(
@@ -2887,574 +4000,217 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                       .toList();
                                                                   _logHomeGamesSection(
                                                                     'nouveautés',
-                                                                    newGamesController
+                                                                    newController
                                                                             .itemList ??
                                                                         const <GamesRecord>[],
-                                                                    newGames,
+                                                                    visibleGames,
                                                                   );
 
-                                                                  if (newGamesController
+                                                                  if (newController
                                                                           .itemList !=
                                                                       null) {
-                                                                    return FutureBuilder<
-                                                                        Map<String,
-                                                                            EnseignesRecord>>(
-                                                                      future:
-                                                                          _getNewGamesEnseignesForGames(
-                                                                        newGames,
-                                                                      ),
-                                                                      builder:
-                                                                          (context,
-                                                                              enseignesSnapshot) {
-                                                                        final enseignesByPath =
-                                                                            enseignesSnapshot.data ??
-                                                                                const <String, EnseignesRecord>{};
-                                                                        return Container(
-                                                                          width:
-                                                                              double.infinity,
-                                                                          height:
-                                                                              AppStyles.gameCardHeight + 8.0,
-                                                                          decoration:
-                                                                              const BoxDecoration(
-                                                                            color:
-                                                                                Colors.transparent,
-                                                                          ),
-                                                                          child:
-                                                                              ListView.separated(
-                                                                            padding:
-                                                                                EdgeInsets.zero,
-                                                                            primary:
-                                                                                false,
-                                                                            scrollDirection:
-                                                                                Axis.horizontal,
-                                                                            itemCount:
-                                                                                newGames.length,
-                                                                            separatorBuilder: (_, __) =>
-                                                                                const SizedBox(width: _homeHorizontalCardGap),
-                                                                            itemBuilder:
-                                                                                (context, index) {
-                                                                              final game = newGames[index];
-                                                                              final enseigne = game.enseigneId != null ? enseignesByPath[game.enseigneId!.path] : null;
-                                                                              return _buildHomeGameCard(
-                                                                                game: game,
-                                                                                enseigne: enseigne,
-                                                                                prizeText: game.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(game.prizeValue),
-                                                                                endDateText: game.endDate != null ? "Jusqu'au : ${dateTimeFormat('d/M/y', game.endDate, locale: FFLocalizations.of(context).languageCode)}" : "Jusqu'au : -",
-                                                                                onTap: () async {
-                                                                                  await _openGameDetails(game);
-                                                                                },
-                                                                              );
-                                                                            },
-                                                                          ),
-                                                                        );
-                                                                      },
+                                                                    return _buildHomeGamesCarousel(
+                                                                      context,
+                                                                      visibleGames,
+                                                                      sectionName:
+                                                                          'Nouveautés',
+                                                                      emptyTitle:
+                                                                          'Aucune nouveaut\u00E9',
+                                                                      emptyDescription:
+                                                                          'Votre liste est actuellement vide',
                                                                     );
                                                                   }
 
-                                                                  return FutureBuilder<
-                                                                      Map<String,
-                                                                          EnseignesRecord>>(
-                                                                    future:
-                                                                        _getNewGamesEnseignesForGames(
-                                                                      newGames,
-                                                                    ),
-                                                                    builder:
-                                                                        (context,
-                                                                            enseignesSnapshot) {
-                                                                      final enseignesByPath = enseignesSnapshot
-                                                                              .data ??
-                                                                          const <String,
-                                                                              EnseignesRecord>{};
-
-                                                                      return Container(
-                                                                        width: double
-                                                                            .infinity,
-                                                                        height: AppStyles.gameCardHeight +
-                                                                            8.0,
-                                                                        decoration:
-                                                                            const BoxDecoration(
-                                                                          color:
-                                                                              Colors.transparent,
-                                                                        ),
-                                                                        child: PagedListView<
-                                                                            DocumentSnapshot<Object?>?,
-                                                                            GamesRecord>.separated(
-                                                                          pagingController:
-                                                                              newGamesController,
-                                                                          padding:
-                                                                              EdgeInsets.zero,
-                                                                          primary:
-                                                                              false,
-                                                                          reverse:
-                                                                              false,
-                                                                          scrollDirection:
-                                                                              Axis.horizontal,
-                                                                          separatorBuilder:
-                                                                              (context, separatorIndex) {
-                                                                            final items =
-                                                                                newGamesController.itemList ?? const <GamesRecord>[];
-                                                                            final currentItemVisible =
-                                                                                separatorIndex < items.length && _isGameVisibleForPlayer(items[separatorIndex]);
-                                                                            final nextItemVisible =
-                                                                                separatorIndex + 1 < items.length && _isGameVisibleForPlayer(items[separatorIndex + 1]);
-
-                                                                            if (!currentItemVisible ||
-                                                                                !nextItemVisible) {
-                                                                              return const SizedBox.shrink();
-                                                                            }
-
-                                                                            return const SizedBox(width: _homeHorizontalCardGap);
-                                                                          },
-                                                                          builderDelegate:
-                                                                              PagedChildBuilderDelegate<GamesRecord>(
-                                                                            // Customize what your widget looks like when it's loading the first page.
-                                                                            firstPageProgressIndicatorBuilder: (_) =>
-                                                                                _buildHomeCarouselLoading(),
-                                                                            // Customize what your widget looks like when it's loading another page.
-                                                                            newPageProgressIndicatorBuilder: (_) =>
-                                                                                _buildHomeCarouselLoading(
-                                                                              message: 'Chargement...',
-                                                                            ),
-                                                                            firstPageErrorIndicatorBuilder: (_) =>
-                                                                                _buildHomeCarouselError(
-                                                                              error: newGamesController.error,
-                                                                              onRetry: newGamesController.refresh,
-                                                                            ),
-                                                                            newPageErrorIndicatorBuilder: (_) =>
-                                                                                _buildHomeCarouselError(
-                                                                              error: newGamesController.error,
-                                                                              onRetry: newGamesController.refresh,
-                                                                            ),
-                                                                            noItemsFoundIndicatorBuilder: (_) =>
-                                                                                const ListEmptyComponentWidget(
-                                                                              title: 'Aucune nouveaut\u00E9',
-                                                                              description: 'Votre liste est actuellement vide',
-                                                                            ),
-                                                                            itemBuilder: (context,
-                                                                                listViewGamesRecord,
-                                                                                listViewIndex) {
-                                                                              if (!_isGameVisibleForPlayer(listViewGamesRecord)) {
-                                                                                return const SizedBox.shrink();
-                                                                              }
-
-                                                                              final enseigne = listViewGamesRecord.enseigneId != null ? enseignesByPath[listViewGamesRecord.enseigneId!.path] : null;
-
-                                                                              return _buildHomeGameCard(
-                                                                                game: listViewGamesRecord,
-                                                                                enseigne: enseigne,
-                                                                                prizeText: listViewGamesRecord.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(listViewGamesRecord.prizeValue),
-                                                                                endDateText: listViewGamesRecord.endDate != null ? "Jusqu'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}" : "Jusqu'au : -",
-                                                                                onTap: () async {
-                                                                                  await _openGameDetails(listViewGamesRecord);
-                                                                                },
-                                                                              );
-                                                                            },
-                                                                          ),
-                                                                        ),
-                                                                      );
-                                                                    },
-                                                                  );
+                                                                  return const SizedBox
+                                                                      .shrink();
                                                                 },
-                                                              );
-                                                            },
-                                                          ),
-                                                          ),
-                                                          KeyedSubtree(
-                                                            key:
-                                                                _bonusFideliteSectionKey,
-                                                            child:
-                                                                _buildBonusGamesZone(),
-                                                          ),
-                                                          ..._sectionHeader(
-                                                            context,
-                                                            'JEUX TERMIN\u00C9S',
-                                                            StreamBuilder<
-                                                              List<
-                                                                  GamesRecord>>(
-                                                            stream:
-                                                                queryGamesRecord(
-                                                              queryBuilder:
-                                                                  (query) => query
-                                                                      .orderBy(
-                                                                'end_date',
-                                                                descending:
-                                                                    true,
                                                               ),
-                                                              limit: 80,
                                                             ),
-                                                            builder: (context,
-                                                                snapshot) {
-                                                              if (snapshot
-                                                                  .hasError) {
-                                                                return _buildHomeCarouselError(
-                                                                  error: snapshot
-                                                                      .error,
-                                                                  onRetry: () =>
-                                                                      safeSetState(
-                                                                          () {}),
-                                                                );
-                                                              }
-                                                              if (!snapshot
-                                                                  .hasData) {
-                                                                return _buildHomeCarouselLoading();
-                                                              }
-                                                              _markHomeDataReady(
-                                                                itemCount: snapshot
-                                                                        .data
-                                                                        ?.length ??
-                                                                    0,
-                                                              );
-                                                              final now =
-                                                                  getCurrentTimestamp;
-                                                              final recentlyEndedGames =
-                                                                  snapshot.data!
-                                                                      .where(
-                                                                          (g) {
-                                                                final end =
-                                                                    g.endDate;
-                                                                if (end ==
-                                                                    null) {
-                                                                  return false;
-                                                                }
-                                                                final endPlus30Days =
-                                                                    end.add(const Duration(
-                                                                        days:
-                                                                            30));
-                                                                return now.isAfter(
-                                                                        end) &&
-                                                                    now.isBefore(
-                                                                        endPlus30Days);
-                                                              }).toList();
+                                                            if (_model
+                                                                    .listViewPagingController6
+                                                                    ?.itemList ==
+                                                                null)
+                                                              Container(
+                                                                width: double
+                                                                    .infinity,
+                                                                height: AppStyles
+                                                                        .gameCardHeight +
+                                                                    8.0,
+                                                                decoration:
+                                                                    const BoxDecoration(
+                                                                  color: Colors
+                                                                      .transparent,
+                                                                ),
+                                                                child: PagedListView<
+                                                                    DocumentSnapshot<
+                                                                        Object?>?,
+                                                                    GamesRecord>.separated(
+                                                                  pagingController:
+                                                                      _model
+                                                                          .setListViewController6(
+                                                                    GamesRecord
+                                                                        .collection
+                                                                        .where(
+                                                                          'hasWinner',
+                                                                          isEqualTo:
+                                                                              false,
+                                                                        )
+                                                                        .where(
+                                                                          'prohibited_for_minors',
+                                                                          isEqualTo:
+                                                                              false,
+                                                                        )
+                                                                        .orderBy(
+                                                                            'created_time',
+                                                                            descending:
+                                                                                true),
+                                                                  ),
+                                                                  padding:
+                                                                      EdgeInsets
+                                                                          .zero,
+                                                                  primary:
+                                                                      false,
+                                                                  reverse:
+                                                                      false,
+                                                                  scrollDirection:
+                                                                      Axis.horizontal,
+                                                                  separatorBuilder:
+                                                                      (context,
+                                                                          separatorIndex) {
+                                                                    final items = _model
+                                                                            .listViewPagingController6
+                                                                            ?.itemList ??
+                                                                        const <GamesRecord>[];
+                                                                    final currentItemVisible = separatorIndex <
+                                                                            items
+                                                                                .length &&
+                                                                        _isGameVisibleForPlayer(
+                                                                            items[separatorIndex]);
+                                                                    final nextItemVisible = separatorIndex +
+                                                                                1 <
+                                                                            items
+                                                                                .length &&
+                                                                        _isGameVisibleForPlayer(items[separatorIndex +
+                                                                            1]);
 
-                                                              return StreamBuilder<
-                                                                  QuerySnapshot<
-                                                                      Map<String,
-                                                                          dynamic>>>(
-                                                                stream: FirebaseFirestore
-                                                                    .instance
-                                                                    .collection(
-                                                                        'animations')
-                                                                    .where(
-                                                                      'status',
-                                                                      isEqualTo:
-                                                                          'active',
-                                                                    )
-                                                                    .snapshots(),
-                                                                builder: (context,
-                                                                    animationsSnapshot) {
-                                                                  if (animationsSnapshot
-                                                                      .hasError) {
-                                                                    return _buildHomeCarouselError(
-                                                                      error: animationsSnapshot
-                                                                          .error,
-                                                                      onRetry: () =>
-                                                                          safeSetState(
-                                                                              () {}),
-                                                                    );
-                                                                  }
-                                                                  if (!animationsSnapshot
-                                                                      .hasData) {
-                                                                    return _buildHomeCarouselLoading(
+                                                                    if (!currentItemVisible ||
+                                                                        !nextItemVisible) {
+                                                                      return const SizedBox
+                                                                          .shrink();
+                                                                    }
+
+                                                                    return const SizedBox(
+                                                                        width:
+                                                                            _homeHorizontalCardGap);
+                                                                  },
+                                                                  builderDelegate:
+                                                                      PagedChildBuilderDelegate<
+                                                                          GamesRecord>(
+                                                                    // Customize what your widget looks like when it's loading the first page.
+                                                                    firstPageProgressIndicatorBuilder:
+                                                                        (_) =>
+                                                                            _buildHomeCarouselLoading(),
+                                                                    // Customize what your widget looks like when it's loading another page.
+                                                                    newPageProgressIndicatorBuilder:
+                                                                        (_) =>
+                                                                            _buildHomeCarouselLoading(
                                                                       message:
                                                                           'Chargement...',
-                                                                    );
-                                                                  }
-
-                                                                  final thirtyDaysAgo =
-                                                                      now.subtract(
-                                                                    const Duration(
-                                                                        days:
-                                                                            30),
-                                                                  );
-                                                                  final recentEndedAnimations =
-                                                                      animationsSnapshot
-                                                                          .data!
-                                                                          .docs
-                                                                          .where(
-                                                                              (doc) {
-                                                                    final data =
-                                                                        doc.data();
-                                                                    final endDate =
-                                                                        _readAnimationDate(
-                                                                      data,
-                                                                      'end_date',
-                                                                    );
-                                                                    if (endDate ==
-                                                                        null) {
-                                                                      return false;
-                                                                    }
-                                                                    return !endDate.isAfter(
-                                                                            now) &&
-                                                                        endDate.isAfter(
-                                                                            thirtyDaysAgo);
-                                                                  }).toList();
-
-                                                                  final finishedItems =
-                                                                      <Map<
-                                                                          String,
-                                                                          dynamic>>[
-                                                                    ...recentlyEndedGames
-                                                                        .map(
-                                                                      (game) =>
-                                                                          {
-                                                                        'type':
-                                                                            'game',
-                                                                        'endDate':
-                                                                            game.endDate,
-                                                                        'game':
-                                                                            game,
-                                                                      },
                                                                     ),
-                                                                    ...recentEndedAnimations
-                                                                        .map(
-                                                                      (animation) =>
-                                                                          {
-                                                                        'type':
-                                                                            'animation',
-                                                                        'endDate':
-                                                                            _readAnimationDate(
-                                                                          animation
-                                                                              .data(),
-                                                                          'end_date',
-                                                                        ),
-                                                                        'animation':
-                                                                            animation,
-                                                                      },
+                                                                    firstPageErrorIndicatorBuilder:
+                                                                        (_) =>
+                                                                            _buildHomeCarouselError(
+                                                                      error: _model
+                                                                          .listViewPagingController6
+                                                                          ?.error,
+                                                                      onRetry: () => _model
+                                                                          .listViewPagingController6
+                                                                          ?.refresh(),
                                                                     ),
-                                                                  ]..sort((a,
-                                                                            b) {
-                                                                          final aDate =
-                                                                              a['endDate'] as DateTime? ?? DateTime.fromMillisecondsSinceEpoch(0);
-                                                                          final bDate =
-                                                                              b['endDate'] as DateTime? ?? DateTime.fromMillisecondsSinceEpoch(0);
-                                                                          return bDate
-                                                                              .compareTo(aDate);
-                                                                        });
-
-                                                                  if (finishedItems
-                                                                      .isEmpty) {
-                                                                    return const ListEmptyComponentWidget(
+                                                                    newPageErrorIndicatorBuilder:
+                                                                        (_) =>
+                                                                            _buildHomeCarouselError(
+                                                                      error: _model
+                                                                          .listViewPagingController6
+                                                                          ?.error,
+                                                                      onRetry: () => _model
+                                                                          .listViewPagingController6
+                                                                          ?.refresh(),
+                                                                    ),
+                                                                    noItemsFoundIndicatorBuilder:
+                                                                        (_) =>
+                                                                            const ListEmptyComponentWidget(
                                                                       title:
-                                                                          'Aucun jeu termin\u00E9',
+                                                                          'Aucune nouveaut\u00E9',
                                                                       description:
-                                                                          ' ',
-                                                                    );
-                                                                  }
-
-                                                                  return SizedBox(
-                                                                    width: double
-                                                                        .infinity,
-                                                                    height: AppStyles
-                                                                        .finishedGameListHeight,
-                                                                    child: ListView
-                                                                        .separated(
-                                                                      padding:
-                                                                          EdgeInsets
-                                                                              .zero,
-                                                                      primary:
-                                                                          false,
-                                                                      scrollDirection:
-                                                                          Axis.horizontal,
-                                                                      itemCount:
-                                                                          finishedItems
-                                                                              .length,
-                                                                      separatorBuilder: (_,
-                                                                              __) =>
-                                                                          const SizedBox(
-                                                                              width: 10.0),
-                                                                      itemBuilder:
-                                                                          (context,
-                                                                              idx) {
-                                                                        final item =
-                                                                            finishedItems[idx];
-                                                                        if (item['type'] ==
-                                                                            'game') {
-                                                                          final game =
-                                                                              item['game'] as GamesRecord;
-                                                                          return FutureBuilder<
-                                                                              EnseignesRecord>(
-                                                                            future:
-                                                                                _getCachedEnseigneFuture(game.enseigneId!),
-                                                                            builder:
-                                                                                (context, enseigneSnapshot) {
-                                                                              final enseigne = enseigneSnapshot.data;
-                                                                              final hasVisibleMainPrize = _hasVisibleMainPrizeForPlayer(game);
-                                                                              final finishedBadgeText = !hasVisibleMainPrize ? 'Lots attribu\u00E9s' : null;
-                                                                              final finishedInfoText = !hasVisibleMainPrize ? 'Lots secondaires attribu\u00E9s' : 'Jeu termin\u00E9';
-                                                                              if (game.mainPrizeWinner == null) {
-                                                                                return _buildHomeGameCard(
-                                                                                  game: game,
-                                                                                  enseigne: enseigne,
-                                                                                  prizeText: game.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(game.prizeValue),
-                                                                                  endDateText: game.endDate != null ? "Jusqu'au : ${dateTimeFormat('d/M/y', game.endDate, locale: FFLocalizations.of(context).languageCode)}" : "Jusqu'au : -",
-                                                                                  badgeText: finishedBadgeText,
-                                                                                  isFinished: true,
-                                                                                  fitContent: true,
-                                                                                  finishedInfoText: finishedInfoText,
-                                                                                  imageHeight: AppStyles.finishedGameImageHeight,
-                                                                                  onTap: () async {
-                                                                                    await _openGameDetails(game);
-                                                                                  },
-                                                                                );
-                                                                              }
-                                                                              return FutureBuilder<UsersRecord?>(
-                                                                                future: fetchWinnerUserIfNeeded(
-                                                                                  gameData: game.snapshotData,
-                                                                                  winnerRef: game.mainPrizeWinner,
-                                                                                ),
-                                                                                builder: (context, winnerSnapshot) {
-                                                                                  final winner = winnerSnapshot.data;
-                                                                                  final winnerLabel = buildWinnerLabelFromSources(
-                                                                                    gameData: game.snapshotData,
-                                                                                    user: winner,
-                                                                                    fallback: 'Gagnant annonc\u00E9',
-                                                                                  );
-                                                                                  return _buildHomeGameCard(
-                                                                                    game: game,
-                                                                                    enseigne: enseigne,
-                                                                                    prizeText: game.prizeValue == 0 ? 'Gains instantan\u00E9s' : _formatEuroAmount(game.prizeValue),
-                                                                                    endDateText: game.endDate != null ? "Jusqu'au : ${dateTimeFormat('d/M/y', game.endDate, locale: FFLocalizations.of(context).languageCode)}" : "Jusqu'au : -",
-                                                                                    badgeText: finishedBadgeText,
-                                                                                    winnerText: winnerLabel,
-                                                                                    winnerMaxLines: 1,
-                                                                                    isFinished: true,
-                                                                                    fitContent: true,
-                                                                                    finishedInfoText: finishedInfoText,
-                                                                                    imageHeight: AppStyles.finishedGameImageHeight,
-                                                                                    onTap: () async {
-                                                                                      await _openGameDetails(game);
-                                                                                    },
-                                                                                  );
-                                                                                },
-                                                                              );
+                                                                          'Votre liste est actuellement vide',
+                                                                    ),
+                                                                    itemBuilder:
+                                                                        (context,
+                                                                            _,
+                                                                            listViewIndex) {
+                                                                      final listViewGamesRecord = _model
+                                                                          .listViewPagingController6!
+                                                                          .itemList![listViewIndex];
+                                                                      if (!_isGameVisibleForPlayer(
+                                                                          listViewGamesRecord)) {
+                                                                        return const SizedBox
+                                                                            .shrink();
+                                                                      }
+                                                                      return FutureBuilder<
+                                                                          EnseignesRecord>(
+                                                                        future:
+                                                                            _getCachedEnseigneFuture(listViewGamesRecord.enseigneId!),
+                                                                        builder:
+                                                                            (context,
+                                                                                enseigneSnapshot) {
+                                                                          final enseigne =
+                                                                              enseigneSnapshot.data;
+                                                                          return _buildHomeGameCard(
+                                                                            game:
+                                                                                listViewGamesRecord,
+                                                                            enseigne:
+                                                                                enseigne,
+                                                                            prizeText: listViewGamesRecord.prizeValue == 0
+                                                                                ? 'Gains instantan\u00E9s'
+                                                                                : _formatEuroAmount(listViewGamesRecord.prizeValue),
+                                                                            endDateText: listViewGamesRecord.endDate != null
+                                                                                ? "Jusqu'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}"
+                                                                                : "Jusqu'au : -",
+                                                                            onTap:
+                                                                                () async {
+                                                                              await _openGameDetails(listViewGamesRecord);
                                                                             },
                                                                           );
-                                                                        }
-
-                                                                        final animation =
-                                                                            item['animation']
-                                                                                as QueryDocumentSnapshot<Map<String, dynamic>>;
-                                                                        final animationData =
-                                                                            animation.data();
-                                                                        return StreamBuilder<
-                                                                            DocumentSnapshot<Map<String, dynamic>>>(
-                                                                          stream: FirebaseFirestore
-                                                                              .instance
-                                                                              .doc('animations/${animation.id}/public_winner/current')
-                                                                              .snapshots(),
-                                                                          builder:
-                                                                              (context, winnerSnapshot) {
-                                                                            final winnerData =
-                                                                                winnerSnapshot.data?.data() ?? const <String, dynamic>{};
-                                                                            final winnerLabel =
-                                                                                (winnerData['label'] as String? ?? '').trim();
-                                                                            return _buildFinishedAnimationHomeCard(
-                                                                              context,
-                                                                              animationId: animation.id,
-                                                                              name: _readAnimationText(animationData, 'name').isNotEmpty ? _readAnimationText(animationData, 'name') : 'Animation',
-                                                                              coverImage: _readAnimationText(animationData, 'cover_image'),
-                                                                              endDate: _readAnimationDate(animationData, 'end_date'),
-                                                                              winnerText: winnerLabel,
-                                                                            );
-                                                                          },
-                                                                        );
-                                                                      },
-                                                                    ),
-                                                                  );
-                                                                },
-                                                              );
-                                                            },
-                                                          ),
-                                                          ),
-                                                        ],
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                            );
-                                          } else {
-                                            _logHomeUserContext(
-                                              branchName: 'minor_filtered',
-                                              isMinor: true,
-                                            );
-                                            _runHomeBranchDiagnostics(
-                                              branchName: 'minor_filtered',
-                                            );
-                                            return SingleChildScrollView(
-                                              child: Column(
-                                                mainAxisSize: MainAxisSize.max,
-                                                children: [
-                                                  _buildActiveAnimationsSection(
-                                                    context,
-                                                    restrictToAdultSafe: true,
-                                                  ),
-                                                  Container(
-                                                    width: double.infinity,
-                                                    decoration:
-                                                        const BoxDecoration(),
-                                                    child: Column(
-                                                      mainAxisSize:
-                                                          MainAxisSize.max,
-                                                      crossAxisAlignment:
-                                                          CrossAxisAlignment
-                                                              .stretch,
-                                                      children: [
-                                                        Padding(
-                                                          padding:
-                                                              const EdgeInsetsDirectional
-                                                                  .fromSTEB(
-                                                                  _homeSectionTitleLeftInset,
-                                                                  0.0,
-                                                                  0.0,
-                                                                  16.0),
-                                                          child: Text(
-                                                            'JEUX \u00C0 LA UNE',
-                                                            style: FlutterFlowTheme
-                                                                    .of(context)
-                                                                .titleLarge
-                                                                .override(
-                                                                  font: GoogleFonts
-                                                                      .interTight(
-                                                                    fontWeight: FlutterFlowTheme.of(
-                                                                            context)
-                                                                        .titleLarge
-                                                                        .fontWeight,
-                                                                    fontStyle: FlutterFlowTheme.of(
-                                                                            context)
-                                                                        .titleLarge
-                                                                        .fontStyle,
+                                                                        },
+                                                                      );
+                                                                    },
                                                                   ),
-                                                                  fontSize:
-                                                                      20.0,
-                                                                  letterSpacing:
-                                                                      0.0,
-                                                                  fontWeight: FlutterFlowTheme.of(
-                                                                          context)
-                                                                      .titleLarge
-                                                                      .fontWeight,
-                                                                  fontStyle: FlutterFlowTheme.of(
-                                                                          context)
-                                                                      .titleLarge
-                                                                      .fontStyle,
                                                                 ),
-                                                          ),
+                                                              ),
+                                                          ],
                                                         ),
-                                                        Container(
-                                                          width:
-                                                              double.infinity,
-                                                          height: AppStyles
-                                                              .gameCardHeight,
-                                                          decoration:
-                                                              const BoxDecoration(),
-                                                          child: PagedListView<
-                                                              DocumentSnapshot<
-                                                                  Object?>?,
-                                                              GamesRecord>.separated(
-                                                            // Branch réelle mineur: Firestore exclut les jeux
-                                                            // `prohibited_for_minors != false` et les champs absents.
-                                                            pagingController: _model
-                                                                .setListViewController5(
+                                                      ),
+                                                      Container(
+                                                        decoration:
+                                                            const BoxDecoration(),
+                                                        child: Builder(
+                                                          builder: (context) {
+                                                            _logHomeQueryBranch(
+                                                              sectionName:
+                                                                  'endingSoon',
+                                                              branchName:
+                                                                  'minor_filtered',
+                                                              clauses: [
+                                                                'hasWinner == false',
+                                                                'prohibited_for_minors == false',
+                                                                'end_date > ${_homeGamesQueryStart.toIso8601String()}',
+                                                                'orderBy end_date asc',
+                                                              ],
+                                                            );
+                                                            final endingController =
+                                                                _model
+                                                                    .setListViewController7(
                                                               GamesRecord
                                                                   .collection
                                                                   .where(
@@ -3467,147 +4223,618 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                     isEqualTo:
                                                                         false,
                                                                   )
+                                                                  .where(
+                                                                    'end_date',
+                                                                    isGreaterThan:
+                                                                        _homeGamesQueryStart,
+                                                                  )
+                                                                  .orderBy(
+                                                                      'end_date'),
+                                                            );
+                                                            final visibleGames =
+                                                                (endingController
+                                                                            .itemList ??
+                                                                        const <GamesRecord>[])
+                                                                    .where(
+                                                                        _isGameVisibleForPlayer)
+                                                                    .toList();
+
+                                                            if (endingController
+                                                                    .itemList !=
+                                                                null) {
+                                                              return Column(
+                                                                mainAxisSize:
+                                                                    MainAxisSize
+                                                                        .max,
+                                                                crossAxisAlignment:
+                                                                    CrossAxisAlignment
+                                                                        .stretch,
+                                                                children: [
+                                                                  Text(
+                                                                    'BIENT\u00D4T FINIS',
+                                                                    style: FlutterFlowTheme.of(
+                                                                            context)
+                                                                        .titleLarge
+                                                                        .override(
+                                                                          font:
+                                                                              GoogleFonts.interTight(
+                                                                            fontWeight:
+                                                                                FlutterFlowTheme.of(context).titleLarge.fontWeight,
+                                                                            fontStyle:
+                                                                                FlutterFlowTheme.of(context).titleLarge.fontStyle,
+                                                                          ),
+                                                                          letterSpacing:
+                                                                              0.0,
+                                                                          fontWeight: FlutterFlowTheme.of(context)
+                                                                              .titleLarge
+                                                                              .fontWeight,
+                                                                          fontStyle: FlutterFlowTheme.of(context)
+                                                                              .titleLarge
+                                                                              .fontStyle,
+                                                                        ),
+                                                                  ),
+                                                                  Container(
+                                                                    width: double
+                                                                        .infinity,
+                                                                    height: AppStyles
+                                                                        .gameCardHeight,
+                                                                    decoration:
+                                                                        const BoxDecoration(
+                                                                      color: Colors
+                                                                          .transparent,
+                                                                    ),
+                                                                    child:
+                                                                        _buildHomeGamesCarousel(
+                                                                      context,
+                                                                      visibleGames,
+                                                                      sectionName:
+                                                                          'Bientôt finis',
+                                                                      emptyTitle:
+                                                                          'Aucun jeux',
+                                                                      emptyDescription:
+                                                                          ' ',
+                                                                    ),
+                                                                  ),
+                                                                ].divide(
+                                                                    const SizedBox(
+                                                                        height:
+                                                                            5.0)),
+                                                              );
+                                                            }
+
+                                                            return const SizedBox
+                                                                .shrink();
+                                                          },
+                                                        ),
+                                                      ),
+                                                      if (_model
+                                                              .listViewPagingController7
+                                                              ?.itemList ==
+                                                          null)
+                                                        Container(
+                                                          decoration:
+                                                              const BoxDecoration(),
+                                                          child: Column(
+                                                            mainAxisSize:
+                                                                MainAxisSize
+                                                                    .max,
+                                                            crossAxisAlignment:
+                                                                CrossAxisAlignment
+                                                                    .stretch,
+                                                            children: [
+                                                              Padding(
+                                                                padding:
+                                                                    const EdgeInsetsDirectional
+                                                                        .fromSTEB(
+                                                                        0.0,
+                                                                        0.0,
+                                                                        0.0,
+                                                                        16.0),
+                                                                child: Text(
+                                                                  'BIENT\u00D4T FINIS',
+                                                                  style: FlutterFlowTheme.of(
+                                                                          context)
+                                                                      .titleLarge
+                                                                      .override(
+                                                                        font: GoogleFonts
+                                                                            .interTight(
+                                                                          fontWeight: FlutterFlowTheme.of(context)
+                                                                              .titleLarge
+                                                                              .fontWeight,
+                                                                          fontStyle: FlutterFlowTheme.of(context)
+                                                                              .titleLarge
+                                                                              .fontStyle,
+                                                                        ),
+                                                                        letterSpacing:
+                                                                            0.0,
+                                                                        fontWeight: FlutterFlowTheme.of(context)
+                                                                            .titleLarge
+                                                                            .fontWeight,
+                                                                        fontStyle: FlutterFlowTheme.of(context)
+                                                                            .titleLarge
+                                                                            .fontStyle,
+                                                                      ),
+                                                                ),
+                                                              ),
+                                                              Container(
+                                                                width: double
+                                                                    .infinity,
+                                                                height: AppStyles
+                                                                        .gameCardHeight +
+                                                                    8.0,
+                                                                decoration:
+                                                                    const BoxDecoration(
+                                                                  color: Colors
+                                                                      .transparent,
+                                                                ),
+                                                                child: PagedListView<
+                                                                    DocumentSnapshot<
+                                                                        Object?>?,
+                                                                    GamesRecord>.separated(
+                                                                  pagingController:
+                                                                      _model
+                                                                          .setListViewController7(
+                                                                    GamesRecord
+                                                                        .collection
+                                                                        .where(
+                                                                          'hasWinner',
+                                                                          isEqualTo:
+                                                                              false,
+                                                                        )
+                                                                        .where(
+                                                                          'prohibited_for_minors',
+                                                                          isEqualTo:
+                                                                              false,
+                                                                        )
+                                                                        .where(
+                                                                          'end_date',
+                                                                          isGreaterThan:
+                                                                              _homeGamesQueryStart,
+                                                                        )
+                                                                        .orderBy(
+                                                                            'end_date'),
+                                                                  ),
+                                                                  padding:
+                                                                      EdgeInsets
+                                                                          .zero,
+                                                                  primary:
+                                                                      false,
+                                                                  reverse:
+                                                                      false,
+                                                                  scrollDirection:
+                                                                      Axis.horizontal,
+                                                                  separatorBuilder:
+                                                                      (context,
+                                                                          separatorIndex) {
+                                                                    final items = _model
+                                                                            .listViewPagingController7
+                                                                            ?.itemList ??
+                                                                        const <GamesRecord>[];
+                                                                    final currentItemVisible = separatorIndex <
+                                                                            items
+                                                                                .length &&
+                                                                        _isGameVisibleForPlayer(
+                                                                            items[separatorIndex]);
+                                                                    final nextItemVisible = separatorIndex +
+                                                                                1 <
+                                                                            items
+                                                                                .length &&
+                                                                        _isGameVisibleForPlayer(items[separatorIndex +
+                                                                            1]);
+
+                                                                    if (!currentItemVisible ||
+                                                                        !nextItemVisible) {
+                                                                      return const SizedBox
+                                                                          .shrink();
+                                                                    }
+
+                                                                    return const SizedBox(
+                                                                        width:
+                                                                            _homeHorizontalCardGap);
+                                                                  },
+                                                                  builderDelegate:
+                                                                      PagedChildBuilderDelegate<
+                                                                          GamesRecord>(
+                                                                    // Customize what your widget looks like when it's loading the first page.
+                                                                    firstPageProgressIndicatorBuilder:
+                                                                        (_) =>
+                                                                            _buildHomeCarouselLoading(),
+                                                                    // Customize what your widget looks like when it's loading another page.
+                                                                    newPageProgressIndicatorBuilder:
+                                                                        (_) =>
+                                                                            _buildHomeCarouselLoading(
+                                                                      message:
+                                                                          'Chargement...',
+                                                                    ),
+                                                                    firstPageErrorIndicatorBuilder:
+                                                                        (_) =>
+                                                                            _buildHomeCarouselError(
+                                                                      error: _model
+                                                                          .listViewPagingController7
+                                                                          ?.error,
+                                                                      onRetry: () => _model
+                                                                          .listViewPagingController7
+                                                                          ?.refresh(),
+                                                                    ),
+                                                                    newPageErrorIndicatorBuilder:
+                                                                        (_) =>
+                                                                            _buildHomeCarouselError(
+                                                                      error: _model
+                                                                          .listViewPagingController7
+                                                                          ?.error,
+                                                                      onRetry: () => _model
+                                                                          .listViewPagingController7
+                                                                          ?.refresh(),
+                                                                    ),
+                                                                    noItemsFoundIndicatorBuilder:
+                                                                        (_) =>
+                                                                            const ListEmptyComponentWidget(
+                                                                      title:
+                                                                          'Aucun jeux',
+                                                                      description:
+                                                                          ' ',
+                                                                    ),
+                                                                    itemBuilder:
+                                                                        (context,
+                                                                            _,
+                                                                            listViewIndex) {
+                                                                      final listViewGamesRecord = _model
+                                                                          .listViewPagingController7!
+                                                                          .itemList![listViewIndex];
+                                                                      if (!_isGameVisibleForPlayer(
+                                                                          listViewGamesRecord)) {
+                                                                        return const SizedBox
+                                                                            .shrink();
+                                                                      }
+                                                                      return FutureBuilder<
+                                                                          EnseignesRecord>(
+                                                                        future:
+                                                                            _getCachedEnseigneFuture(listViewGamesRecord.enseigneId!),
+                                                                        builder:
+                                                                            (context,
+                                                                                enseigneSnapshot) {
+                                                                          final enseigne =
+                                                                              enseigneSnapshot.data;
+                                                                          return _buildHomeGameCard(
+                                                                            game:
+                                                                                listViewGamesRecord,
+                                                                            enseigne:
+                                                                                enseigne,
+                                                                            prizeText: listViewGamesRecord.prizeValue == 0
+                                                                                ? 'Gains instantan\u00E9s'
+                                                                                : _formatEuroAmount(listViewGamesRecord.prizeValue),
+                                                                            endDateText: listViewGamesRecord.endDate != null
+                                                                                ? "Jusqu'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}"
+                                                                                : "Jusqu'au : -",
+                                                                            onTap:
+                                                                                () async {
+                                                                              await _openGameDetails(listViewGamesRecord);
+                                                                            },
+                                                                          );
+                                                                        },
+                                                                      );
+                                                                    },
+                                                                  ),
+                                                                ),
+                                                              ),
+                                                            ],
+                                                          ),
+                                                        ),
+                                                      _buildMerchantReferralZone(
+                                                          context),
+                                                      _buildAdHomeReferralBannerZone(
+                                                          context),
+                                                    ].divide(const SizedBox(
+                                                        height: 3.0)),
+                                                  ),
+                                                );
+                                              }
+                                            },
+                                          );
+                                        } else {
+                                          _logHomeUserContext(
+                                            branchName: 'prize_value_filtered',
+                                            isMinor: false,
+                                          );
+                                          _runHomeBranchDiagnostics(
+                                            branchName: 'prize_value_filtered',
+                                          );
+                                          return RefreshIndicator(
+                                            key: const Key(
+                                                'RefreshIndicator_jug9m9tx'),
+                                            onRefresh: _refreshHomeContent,
+                                            child: SingleChildScrollView(
+                                              physics:
+                                                  const AlwaysScrollableScrollPhysics(),
+                                              child: Column(
+                                                mainAxisSize: MainAxisSize.max,
+                                                children: [
+                                                  _buildActiveAnimationsSection(
+                                                    context,
+                                                  ),
+                                                  Container(
+                                                    width: double.infinity,
+                                                    decoration:
+                                                        const BoxDecoration(),
+                                                    child: Column(
+                                                      mainAxisSize:
+                                                          MainAxisSize.max,
+                                                      crossAxisAlignment:
+                                                          CrossAxisAlignment
+                                                              .stretch,
+                                                      children: [
+                                                        Text(
+                                                          'JEUX \u00C0 LA UNE',
+                                                          style: FlutterFlowTheme
+                                                                  .of(context)
+                                                              .titleLarge
+                                                              .override(
+                                                                font: GoogleFonts
+                                                                    .interTight(
+                                                                  fontWeight: FlutterFlowTheme.of(
+                                                                          context)
+                                                                      .titleLarge
+                                                                      .fontWeight,
+                                                                  fontStyle: FlutterFlowTheme.of(
+                                                                          context)
+                                                                      .titleLarge
+                                                                      .fontStyle,
+                                                                ),
+                                                                fontSize: 20.0,
+                                                                letterSpacing:
+                                                                    0.0,
+                                                                fontWeight: FlutterFlowTheme.of(
+                                                                        context)
+                                                                    .titleLarge
+                                                                    .fontWeight,
+                                                                fontStyle: FlutterFlowTheme.of(
+                                                                        context)
+                                                                    .titleLarge
+                                                                    .fontStyle,
+                                                              ),
+                                                        ),
+                                                        Builder(
+                                                          builder: (context) {
+                                                            _logHomeQueryBranch(
+                                                              sectionName:
+                                                                  'featured',
+                                                              branchName:
+                                                                  'prize_value_filtered',
+                                                              clauses: const [
+                                                                'hasWinner == false',
+                                                                'prize_value > 0',
+                                                                'orderBy prize_value desc',
+                                                              ],
+                                                            );
+                                                            final featuredController =
+                                                                _model
+                                                                    .setListViewController8(
+                                                              GamesRecord
+                                                                  .collection
+                                                                  .where(
+                                                                    'hasWinner',
+                                                                    isEqualTo:
+                                                                        false,
+                                                                  )
+                                                                  .where(
+                                                                    'prize_value',
+                                                                    isGreaterThan:
+                                                                        0,
+                                                                  )
                                                                   .orderBy(
                                                                       'prize_value',
                                                                       descending:
                                                                           true),
-                                                            ),
-                                                            padding:
-                                                                EdgeInsets.zero,
-                                                            primary: false,
-                                                            reverse: false,
-                                                            scrollDirection:
-                                                                Axis.horizontal,
-                                                            separatorBuilder:
-                                                                (context,
-                                                                    separatorIndex) {
-                                                              final items = _model
-                                                                      .listViewPagingController5
-                                                                      ?.itemList ??
-                                                                  const <GamesRecord>[];
-                                                              final currentItemVisible =
-                                                                  separatorIndex <
-                                                                          items
-                                                                              .length &&
-                                                                      _isGameVisibleForPlayer(
-                                                                          items[
-                                                                              separatorIndex]);
-                                                              final nextItemVisible = separatorIndex +
-                                                                          1 <
-                                                                      items
-                                                                          .length &&
-                                                                  _isGameVisibleForPlayer(items[
-                                                                      separatorIndex +
-                                                                          1]);
+                                                            );
+                                                            final featuredGames =
+                                                                (featuredController
+                                                                            .itemList ??
+                                                                        const <GamesRecord>[])
+                                                                    .where(
+                                                                        _isGameVisibleForPlayer)
+                                                                    .toList();
 
-                                                              if (!currentItemVisible ||
-                                                                  !nextItemVisible) {
-                                                                return const SizedBox
-                                                                    .shrink();
-                                                              }
-
-                                                              return const SizedBox(
-                                                                  width:
-                                                                      _homeHorizontalCardGap);
-                                                            },
-                                                            builderDelegate:
-                                                                PagedChildBuilderDelegate<
-                                                                    GamesRecord>(
-                                                              // Customize what your widget looks like when it's loading the first page.
-                                                              firstPageProgressIndicatorBuilder:
-                                                                  (_) =>
-                                                                      _buildHomeCarouselLoading(),
-                                                              // Customize what your widget looks like when it's loading another page.
-                                                              newPageProgressIndicatorBuilder:
-                                                                  (_) =>
-                                                                      _buildHomeCarouselLoading(
-                                                                message:
-                                                                    'Chargement...',
-                                                              ),
-                                                              firstPageErrorIndicatorBuilder:
-                                                                  (_) =>
-                                                                      _buildHomeCarouselError(
-                                                                error: _model
-                                                                    .listViewPagingController5
-                                                                    ?.error,
-                                                                onRetry: () => _model
-                                                                    .listViewPagingController5
-                                                                    ?.refresh(),
-                                                              ),
-                                                              newPageErrorIndicatorBuilder:
-                                                                  (_) =>
-                                                                      _buildHomeCarouselError(
-                                                                error: _model
-                                                                    .listViewPagingController5
-                                                                    ?.error,
-                                                                onRetry: () => _model
-                                                                    .listViewPagingController5
-                                                                    ?.refresh(),
-                                                              ),
-                                                              noItemsFoundIndicatorBuilder:
-                                                                  (_) =>
-                                                                      const SizedBox(
+                                                            if (featuredController
+                                                                    .itemList !=
+                                                                null) {
+                                                              return Container(
+                                                                width: double
+                                                                    .infinity,
                                                                 height: AppStyles
                                                                     .gameCardHeight,
+                                                                decoration:
+                                                                    const BoxDecoration(),
                                                                 child:
-                                                                    ListEmptyComponentWidget(
-                                                                  title:
-                                                                      'Liste vide',
-                                                                  description:
-                                                                      'Il n\'y a pas de jeux pour le moment',
+                                                                    _buildFeaturedGamesCarousel(
+                                                                  context,
+                                                                  featuredGames,
+                                                                  'À la une',
                                                                 ),
+                                                              );
+                                                            }
+
+                                                            return const SizedBox
+                                                                .shrink();
+                                                          },
+                                                        ),
+                                                        if (_model
+                                                                .listViewPagingController8
+                                                                ?.itemList ==
+                                                            null)
+                                                          Container(
+                                                            width:
+                                                                double.infinity,
+                                                            height: AppStyles
+                                                                    .gameCardHeight +
+                                                                8.0,
+                                                            decoration:
+                                                                const BoxDecoration(),
+                                                            child: PagedListView<
+                                                                DocumentSnapshot<
+                                                                    Object?>?,
+                                                                GamesRecord>.separated(
+                                                              pagingController:
+                                                                  _model
+                                                                      .setListViewController8(
+                                                                GamesRecord
+                                                                    .collection
+                                                                    .where(
+                                                                      'hasWinner',
+                                                                      isEqualTo:
+                                                                          false,
+                                                                    )
+                                                                    .where(
+                                                                      'prize_value',
+                                                                      isGreaterThan:
+                                                                          0,
+                                                                    )
+                                                                    .orderBy(
+                                                                        'prize_value',
+                                                                        descending:
+                                                                            true),
                                                               ),
-                                                              itemBuilder: (context,
-                                                                  _,
-                                                                  listViewIndex) {
-                                                                final listViewGamesRecord = _model
-                                                                        .listViewPagingController5!
-                                                                        .itemList![
-                                                                    listViewIndex];
-                                                                if (!_isGameVisibleForPlayer(
-                                                                    listViewGamesRecord)) {
+                                                              padding:
+                                                                  EdgeInsets
+                                                                      .zero,
+                                                              primary: false,
+                                                              reverse: false,
+                                                              scrollDirection:
+                                                                  Axis.horizontal,
+                                                              separatorBuilder:
+                                                                  (context,
+                                                                      separatorIndex) {
+                                                                final items = _model
+                                                                        .listViewPagingController8
+                                                                        ?.itemList ??
+                                                                    const <GamesRecord>[];
+                                                                final currentItemVisible = separatorIndex <
+                                                                        items
+                                                                            .length &&
+                                                                    _isGameVisibleForPlayer(
+                                                                        items[
+                                                                            separatorIndex]);
+                                                                final nextItemVisible = separatorIndex +
+                                                                            1 <
+                                                                        items
+                                                                            .length &&
+                                                                    _isGameVisibleForPlayer(items[
+                                                                        separatorIndex +
+                                                                            1]);
+
+                                                                if (!currentItemVisible ||
+                                                                    !nextItemVisible) {
                                                                   return const SizedBox
                                                                       .shrink();
                                                                 }
-                                                                return FutureBuilder<
-                                                                    EnseignesRecord>(
-                                                                  future: _getCachedEnseigneFuture(
-                                                                      listViewGamesRecord
-                                                                          .enseigneId!),
-                                                                  builder: (context,
-                                                                      enseigneSnapshot) {
-                                                                    final enseigne =
-                                                                        enseigneSnapshot
-                                                                            .data;
-                                                                    return _buildHomeGameCard(
-                                                                      game:
-                                                                          listViewGamesRecord,
-                                                                      enseigne:
-                                                                          enseigne,
-                                                                      prizeText: listViewGamesRecord.prizeValue ==
-                                                                              0
-                                                                          ? 'Gains instantan\u00E9s'
-                                                                          : _formatEuroAmount(
-                                                                              listViewGamesRecord.prizeValue),
-                                                                      endDateText: listViewGamesRecord.endDate !=
-                                                                              null
-                                                                          ? "Jusqu'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}"
-                                                                          : "Jusqu'au : -",
-                                                                      onTap:
-                                                                          () async {
-                                                                        await _openGameDetails(
-                                                                            listViewGamesRecord);
-                                                                      },
-                                                                    );
-                                                                  },
+
+                                                                return const SizedBox(
+                                                                  width:
+                                                                      _homeHorizontalCardGap,
                                                                 );
                                                               },
+                                                              builderDelegate:
+                                                                  PagedChildBuilderDelegate<
+                                                                      GamesRecord>(
+                                                                // Customize what your widget looks like when it's loading the first page.
+                                                                firstPageProgressIndicatorBuilder:
+                                                                    (_) =>
+                                                                        _buildHomeCarouselLoading(),
+                                                                // Customize what your widget looks like when it's loading another page.
+                                                                newPageProgressIndicatorBuilder:
+                                                                    (_) =>
+                                                                        _buildHomeCarouselLoading(
+                                                                  message:
+                                                                      'Chargement...',
+                                                                ),
+                                                                firstPageErrorIndicatorBuilder:
+                                                                    (_) =>
+                                                                        _buildHomeCarouselError(
+                                                                  error: _model
+                                                                      .listViewPagingController8
+                                                                      ?.error,
+                                                                  onRetry: () => _model
+                                                                      .listViewPagingController8
+                                                                      ?.refresh(),
+                                                                ),
+                                                                newPageErrorIndicatorBuilder:
+                                                                    (_) =>
+                                                                        _buildHomeCarouselError(
+                                                                  error: _model
+                                                                      .listViewPagingController8
+                                                                      ?.error,
+                                                                  onRetry: () => _model
+                                                                      .listViewPagingController8
+                                                                      ?.refresh(),
+                                                                ),
+                                                                noItemsFoundIndicatorBuilder:
+                                                                    (_) =>
+                                                                        const SizedBox(
+                                                                  height: AppStyles
+                                                                      .gameCardHeight,
+                                                                  child:
+                                                                      ListEmptyComponentWidget(
+                                                                    title:
+                                                                        'Liste vide',
+                                                                    description:
+                                                                        'Il n\'y a pas de jeux pour le moment',
+                                                                  ),
+                                                                ),
+                                                                itemBuilder:
+                                                                    (context, _,
+                                                                        listViewIndex) {
+                                                                  final listViewGamesRecord = _model
+                                                                          .listViewPagingController8!
+                                                                          .itemList![
+                                                                      listViewIndex];
+                                                                  if (!_isGameVisibleForPlayer(
+                                                                      listViewGamesRecord)) {
+                                                                    return const SizedBox
+                                                                        .shrink();
+                                                                  }
+                                                                  return FutureBuilder<
+                                                                      EnseignesRecord>(
+                                                                    future: _getCachedEnseigneFuture(
+                                                                        listViewGamesRecord
+                                                                            .enseigneId!),
+                                                                    builder:
+                                                                        (context,
+                                                                            enseigneSnapshot) {
+                                                                      final enseigne =
+                                                                          enseigneSnapshot
+                                                                              .data;
+                                                                      return _buildHomeGameCard(
+                                                                        game:
+                                                                            listViewGamesRecord,
+                                                                        enseigne:
+                                                                            enseigne,
+                                                                        prizeText: listViewGamesRecord.prizeValue ==
+                                                                                0
+                                                                            ? 'Gains instantan\u00E9s'
+                                                                            : _formatEuroAmount(listViewGamesRecord.prizeValue),
+                                                                        endDateText: listViewGamesRecord.endDate !=
+                                                                                null
+                                                                            ? 'Jusqu\'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}'
+                                                                            : 'Jusqu\'au : -',
+                                                                        onTap:
+                                                                            () async {
+                                                                          await _openGameDetails(
+                                                                              listViewGamesRecord);
+                                                                        },
+                                                                      );
+                                                                    },
+                                                                  );
+                                                                },
+                                                              ),
                                                             ),
                                                           ),
-                                                        ),
-                                                      ],
+                                                      ].divide(const SizedBox(
+                                                          height: 5.0)),
                                                     ),
                                                   ),
+                                                  _buildAdHomeBannerZone(
+                                                      context),
+                                                  _buildReferralGamesZone(
+                                                      context),
                                                   Container(
                                                     width: double.infinity,
                                                     decoration:
@@ -3622,11 +4849,10 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                         Padding(
                                                           padding:
                                                               const EdgeInsetsDirectional
-                                                                  .fromSTEB(
-                                                                  _homeSectionTitleLeftInset,
-                                                                  0.0,
-                                                                  0.0,
-                                                                  16.0),
+                                                                  .only(
+                                                            start:
+                                                                _homeSectionTitleLeftInset,
+                                                          ),
                                                           child: Text(
                                                             'NOUVEAUT\u00C9S',
                                                             style: FlutterFlowTheme
@@ -3661,7 +4887,8 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                           width:
                                                               double.infinity,
                                                           height: AppStyles
-                                                              .gameCardHeight,
+                                                                  .gameCardHeight +
+                                                              8.0,
                                                           decoration:
                                                               const BoxDecoration(
                                                             color: Colors
@@ -3669,29 +4896,13 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                           ),
                                                           child: Builder(
                                                             builder: (context) {
-                                                              _logHomeQueryBranch(
-                                                                sectionName:
-                                                                    'new',
-                                                                branchName:
-                                                                    'minor_filtered',
-                                                                clauses: const [
-                                                                  'hasWinner == false',
-                                                                  'prohibited_for_minors == false',
-                                                                  'orderBy created_time desc',
-                                                                ],
-                                                              );
                                                               final newController =
                                                                   _model
-                                                                      .setListViewController6(
+                                                                      .setListViewController9(
                                                                 GamesRecord
                                                                     .collection
                                                                     .where(
                                                                       'hasWinner',
-                                                                      isEqualTo:
-                                                                          false,
-                                                                    )
-                                                                    .where(
-                                                                      'prohibited_for_minors',
                                                                       isEqualTo:
                                                                           false,
                                                                     )
@@ -3736,15 +4947,14 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                           ),
                                                         ),
                                                         if (_model
-                                                                .listViewPagingController6
+                                                                .listViewPagingController9
                                                                 ?.itemList ==
                                                             null)
                                                           Container(
                                                             width:
                                                                 double.infinity,
                                                             height: AppStyles
-                                                                    .gameCardHeight +
-                                                                8.0,
+                                                                .gameCardHeight,
                                                             decoration:
                                                                 const BoxDecoration(
                                                               color: Colors
@@ -3756,16 +4966,11 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                 GamesRecord>.separated(
                                                               pagingController:
                                                                   _model
-                                                                      .setListViewController6(
+                                                                      .setListViewController9(
                                                                 GamesRecord
                                                                     .collection
                                                                     .where(
                                                                       'hasWinner',
-                                                                      isEqualTo:
-                                                                          false,
-                                                                    )
-                                                                    .where(
-                                                                      'prohibited_for_minors',
                                                                       isEqualTo:
                                                                           false,
                                                                     )
@@ -3775,8 +4980,10 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                             true),
                                                               ),
                                                               padding:
-                                                                  EdgeInsets
-                                                                      .zero,
+                                                                  const EdgeInsets
+                                                                      .only(
+                                                                      right:
+                                                                          20.0),
                                                               primary: false,
                                                               reverse: false,
                                                               scrollDirection:
@@ -3785,7 +4992,7 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                   (context,
                                                                       separatorIndex) {
                                                                 final items = _model
-                                                                        .listViewPagingController6
+                                                                        .listViewPagingController9
                                                                         ?.itemList ??
                                                                     const <GamesRecord>[];
                                                                 final currentItemVisible = separatorIndex <
@@ -3809,8 +5016,9 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                 }
 
                                                                 return const SizedBox(
-                                                                    width:
-                                                                        _homeHorizontalCardGap);
+                                                                  width:
+                                                                      _homeHorizontalCardGap,
+                                                                );
                                                               },
                                                               builderDelegate:
                                                                   PagedChildBuilderDelegate<
@@ -3830,20 +5038,20 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                     (_) =>
                                                                         _buildHomeCarouselError(
                                                                   error: _model
-                                                                      .listViewPagingController6
+                                                                      .listViewPagingController9
                                                                       ?.error,
                                                                   onRetry: () => _model
-                                                                      .listViewPagingController6
+                                                                      .listViewPagingController9
                                                                       ?.refresh(),
                                                                 ),
                                                                 newPageErrorIndicatorBuilder:
                                                                     (_) =>
                                                                         _buildHomeCarouselError(
                                                                   error: _model
-                                                                      .listViewPagingController6
+                                                                      .listViewPagingController9
                                                                       ?.error,
                                                                   onRetry: () => _model
-                                                                      .listViewPagingController6
+                                                                      .listViewPagingController9
                                                                       ?.refresh(),
                                                                 ),
                                                                 noItemsFoundIndicatorBuilder:
@@ -3858,7 +5066,7 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                     (context, _,
                                                                         listViewIndex) {
                                                                   final listViewGamesRecord = _model
-                                                                          .listViewPagingController6!
+                                                                          .listViewPagingController9!
                                                                           .itemList![
                                                                       listViewIndex];
                                                                   if (!_isGameVisibleForPlayer(
@@ -3888,8 +5096,8 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                             : _formatEuroAmount(listViewGamesRecord.prizeValue),
                                                                         endDateText: listViewGamesRecord.endDate !=
                                                                                 null
-                                                                            ? "Jusqu'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}"
-                                                                            : "Jusqu'au : -",
+                                                                            ? 'Jusqu\'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}'
+                                                                            : 'Jusqu\'au : -',
                                                                         onTap:
                                                                             () async {
                                                                           await _openGameDetails(
@@ -3902,7 +5110,8 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                               ),
                                                             ),
                                                           ),
-                                                      ],
+                                                      ].divide(const SizedBox(
+                                                          height: 5.0)),
                                                     ),
                                                   ),
                                                   Container(
@@ -3910,36 +5119,14 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                         const BoxDecoration(),
                                                     child: Builder(
                                                       builder: (context) {
-                                                        _logHomeQueryBranch(
-                                                          sectionName:
-                                                              'endingSoon',
-                                                          branchName:
-                                                              'minor_filtered',
-                                                          clauses: [
-                                                            'hasWinner == false',
-                                                            'prohibited_for_minors == false',
-                                                            'end_date > ${getCurrentTimestamp.toIso8601String()}',
-                                                            'orderBy end_date asc',
-                                                          ],
-                                                        );
                                                         final endingController =
                                                             _model
-                                                                .setListViewController7(
+                                                                .setListViewController10(
                                                           GamesRecord.collection
                                                               .where(
                                                                 'hasWinner',
                                                                 isEqualTo:
                                                                     false,
-                                                              )
-                                                              .where(
-                                                                'prohibited_for_minors',
-                                                                isEqualTo:
-                                                                    false,
-                                                              )
-                                                              .where(
-                                                                'end_date',
-                                                                isGreaterThan:
-                                                                    getCurrentTimestamp,
                                                               )
                                                               .orderBy(
                                                                   'end_date'),
@@ -3951,6 +5138,13 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                 .where(
                                                                     _isGameVisibleForPlayer)
                                                                 .toList();
+                                                        _logHomeGamesSection(
+                                                          'bientôt finis',
+                                                          endingController
+                                                                  .itemList ??
+                                                              const <GamesRecord>[],
+                                                          visibleGames,
+                                                        );
 
                                                         if (endingController
                                                                 .itemList !=
@@ -4025,845 +5219,13 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                     ),
                                                   ),
                                                   if (_model
-                                                          .listViewPagingController7
+                                                          .listViewPagingController10
                                                           ?.itemList ==
                                                       null)
                                                     Container(
                                                       decoration:
                                                           const BoxDecoration(),
                                                       child: Column(
-                                                        mainAxisSize:
-                                                            MainAxisSize.max,
-                                                        crossAxisAlignment:
-                                                            CrossAxisAlignment
-                                                                .stretch,
-                                                        children: [
-                                                          Padding(
-                                                            padding:
-                                                                const EdgeInsetsDirectional
-                                                                    .fromSTEB(
-                                                                    0.0,
-                                                                    0.0,
-                                                                    0.0,
-                                                                    16.0),
-                                                            child: Text(
-                                                              'BIENT\u00D4T FINIS',
-                                                              style: FlutterFlowTheme
-                                                                      .of(context)
-                                                                  .titleLarge
-                                                                  .override(
-                                                                    font: GoogleFonts
-                                                                        .interTight(
-                                                                      fontWeight: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .titleLarge
-                                                                          .fontWeight,
-                                                                      fontStyle: FlutterFlowTheme.of(
-                                                                              context)
-                                                                          .titleLarge
-                                                                          .fontStyle,
-                                                                    ),
-                                                                    letterSpacing:
-                                                                        0.0,
-                                                                    fontWeight: FlutterFlowTheme.of(
-                                                                            context)
-                                                                        .titleLarge
-                                                                        .fontWeight,
-                                                                    fontStyle: FlutterFlowTheme.of(
-                                                                            context)
-                                                                        .titleLarge
-                                                                        .fontStyle,
-                                                                  ),
-                                                            ),
-                                                          ),
-                                                          Container(
-                                                            width:
-                                                                double.infinity,
-                                                            height: AppStyles
-                                                                    .gameCardHeight +
-                                                                8.0,
-                                                            decoration:
-                                                                const BoxDecoration(
-                                                              color: Colors
-                                                                  .transparent,
-                                                            ),
-                                                            child: PagedListView<
-                                                                DocumentSnapshot<
-                                                                    Object?>?,
-                                                                GamesRecord>.separated(
-                                                              pagingController:
-                                                                  _model
-                                                                      .setListViewController7(
-                                                                GamesRecord
-                                                                    .collection
-                                                                    .where(
-                                                                      'hasWinner',
-                                                                      isEqualTo:
-                                                                          false,
-                                                                    )
-                                                                    .where(
-                                                                      'prohibited_for_minors',
-                                                                      isEqualTo:
-                                                                          false,
-                                                                    )
-                                                                    .where(
-                                                                      'end_date',
-                                                                      isGreaterThan:
-                                                                          getCurrentTimestamp,
-                                                                    )
-                                                                    .orderBy(
-                                                                        'end_date'),
-                                                              ),
-                                                              padding:
-                                                                  EdgeInsets
-                                                                      .zero,
-                                                              primary: false,
-                                                              reverse: false,
-                                                              scrollDirection:
-                                                                  Axis.horizontal,
-                                                              separatorBuilder:
-                                                                  (context,
-                                                                      separatorIndex) {
-                                                                final items = _model
-                                                                        .listViewPagingController7
-                                                                        ?.itemList ??
-                                                                    const <GamesRecord>[];
-                                                                final currentItemVisible = separatorIndex <
-                                                                        items
-                                                                            .length &&
-                                                                    _isGameVisibleForPlayer(
-                                                                        items[
-                                                                            separatorIndex]);
-                                                                final nextItemVisible = separatorIndex +
-                                                                            1 <
-                                                                        items
-                                                                            .length &&
-                                                                    _isGameVisibleForPlayer(items[
-                                                                        separatorIndex +
-                                                                            1]);
-
-                                                                if (!currentItemVisible ||
-                                                                    !nextItemVisible) {
-                                                                  return const SizedBox
-                                                                      .shrink();
-                                                                }
-
-                                                                return const SizedBox(
-                                                                    width:
-                                                                        _homeHorizontalCardGap);
-                                                              },
-                                                              builderDelegate:
-                                                                  PagedChildBuilderDelegate<
-                                                                      GamesRecord>(
-                                                                // Customize what your widget looks like when it's loading the first page.
-                                                                firstPageProgressIndicatorBuilder:
-                                                                    (_) =>
-                                                                        _buildHomeCarouselLoading(),
-                                                                // Customize what your widget looks like when it's loading another page.
-                                                                newPageProgressIndicatorBuilder:
-                                                                    (_) =>
-                                                                        _buildHomeCarouselLoading(
-                                                                  message:
-                                                                      'Chargement...',
-                                                                ),
-                                                                firstPageErrorIndicatorBuilder:
-                                                                    (_) =>
-                                                                        _buildHomeCarouselError(
-                                                                  error: _model
-                                                                      .listViewPagingController7
-                                                                      ?.error,
-                                                                  onRetry: () => _model
-                                                                      .listViewPagingController7
-                                                                      ?.refresh(),
-                                                                ),
-                                                                newPageErrorIndicatorBuilder:
-                                                                    (_) =>
-                                                                        _buildHomeCarouselError(
-                                                                  error: _model
-                                                                      .listViewPagingController7
-                                                                      ?.error,
-                                                                  onRetry: () => _model
-                                                                      .listViewPagingController7
-                                                                      ?.refresh(),
-                                                                ),
-                                                                noItemsFoundIndicatorBuilder:
-                                                                    (_) =>
-                                                                        const ListEmptyComponentWidget(
-                                                                  title:
-                                                                      'Aucun jeux',
-                                                                  description:
-                                                                      ' ',
-                                                                ),
-                                                                itemBuilder:
-                                                                    (context, _,
-                                                                        listViewIndex) {
-                                                                  final listViewGamesRecord = _model
-                                                                          .listViewPagingController7!
-                                                                          .itemList![
-                                                                      listViewIndex];
-                                                                  if (!_isGameVisibleForPlayer(
-                                                                      listViewGamesRecord)) {
-                                                                    return const SizedBox
-                                                                        .shrink();
-                                                                  }
-                                                                  return FutureBuilder<
-                                                                      EnseignesRecord>(
-                                                                    future: _getCachedEnseigneFuture(
-                                                                        listViewGamesRecord
-                                                                            .enseigneId!),
-                                                                    builder:
-                                                                        (context,
-                                                                            enseigneSnapshot) {
-                                                                      final enseigne =
-                                                                          enseigneSnapshot
-                                                                              .data;
-                                                                      return _buildHomeGameCard(
-                                                                        game:
-                                                                            listViewGamesRecord,
-                                                                        enseigne:
-                                                                            enseigne,
-                                                                        prizeText: listViewGamesRecord.prizeValue ==
-                                                                                0
-                                                                            ? 'Gains instantan\u00E9s'
-                                                                            : _formatEuroAmount(listViewGamesRecord.prizeValue),
-                                                                        endDateText: listViewGamesRecord.endDate !=
-                                                                                null
-                                                                            ? "Jusqu'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}"
-                                                                            : "Jusqu'au : -",
-                                                                        onTap:
-                                                                            () async {
-                                                                          await _openGameDetails(
-                                                                              listViewGamesRecord);
-                                                                        },
-                                                                      );
-                                                                    },
-                                                                  );
-                                                                },
-                                                              ),
-                                                            ),
-                                                          ),
-                                                        ],
-                                                      ),
-                                                    ),
-                                                ].divide(const SizedBox(
-                                                    height: 3.0)),
-                                              ),
-                                            );
-                                          }
-                                        },
-                                      );
-                                    } else {
-                                      _logHomeUserContext(
-                                        branchName: 'prize_value_filtered',
-                                        isMinor: false,
-                                      );
-                                      _runHomeBranchDiagnostics(
-                                        branchName: 'prize_value_filtered',
-                                      );
-                                      return RefreshIndicator(
-                                        key: const Key(
-                                            'RefreshIndicator_jug9m9tx'),
-                                        onRefresh: _refreshHomeContent,
-                                        child: SingleChildScrollView(
-                                          physics:
-                                              const AlwaysScrollableScrollPhysics(),
-                                          child: Column(
-                                            mainAxisSize: MainAxisSize.max,
-                                            children: [
-                                              _buildActiveAnimationsSection(
-                                                context,
-                                              ),
-                                              Container(
-                                                width: double.infinity,
-                                                decoration:
-                                                    const BoxDecoration(),
-                                                child: Column(
-                                                  mainAxisSize:
-                                                      MainAxisSize.max,
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment
-                                                          .stretch,
-                                                  children: [
-                                                    Text(
-                                                      'JEUX \u00C0 LA UNE',
-                                                      style:
-                                                          FlutterFlowTheme.of(
-                                                                  context)
-                                                              .titleLarge
-                                                              .override(
-                                                                font: GoogleFonts
-                                                                    .interTight(
-                                                                  fontWeight: FlutterFlowTheme.of(
-                                                                          context)
-                                                                      .titleLarge
-                                                                      .fontWeight,
-                                                                  fontStyle: FlutterFlowTheme.of(
-                                                                          context)
-                                                                      .titleLarge
-                                                                      .fontStyle,
-                                                                ),
-                                                                fontSize: 20.0,
-                                                                letterSpacing:
-                                                                    0.0,
-                                                                fontWeight: FlutterFlowTheme.of(
-                                                                        context)
-                                                                    .titleLarge
-                                                                    .fontWeight,
-                                                                fontStyle: FlutterFlowTheme.of(
-                                                                        context)
-                                                                    .titleLarge
-                                                                    .fontStyle,
-                                                              ),
-                                                    ),
-                                                    Builder(
-                                                      builder: (context) {
-                                                        _logHomeQueryBranch(
-                                                          sectionName:
-                                                              'featured',
-                                                          branchName:
-                                                              'prize_value_filtered',
-                                                          clauses: const [
-                                                            'hasWinner == false',
-                                                            'prize_value > 0',
-                                                            'orderBy prize_value desc',
-                                                          ],
-                                                        );
-                                                        final featuredController =
-                                                            _model
-                                                                .setListViewController8(
-                                                          GamesRecord.collection
-                                                              .where(
-                                                                'hasWinner',
-                                                                isEqualTo:
-                                                                    false,
-                                                              )
-                                                              .where(
-                                                                'prize_value',
-                                                                isGreaterThan:
-                                                                    0,
-                                                              )
-                                                              .orderBy(
-                                                                  'prize_value',
-                                                                  descending:
-                                                                      true),
-                                                        );
-                                                        final featuredGames =
-                                                            (featuredController
-                                                                        .itemList ??
-                                                                    const <GamesRecord>[])
-                                                                .where(
-                                                                    _isGameVisibleForPlayer)
-                                                                .toList();
-
-                                                        if (featuredController
-                                                                .itemList !=
-                                                            null) {
-                                                          return Container(
-                                                            width:
-                                                                double.infinity,
-                                                            height: AppStyles
-                                                                .gameCardHeight,
-                                                            decoration:
-                                                                const BoxDecoration(),
-                                                            child:
-                                                                _buildFeaturedGamesCarousel(
-                                                              context,
-                                                              featuredGames,
-                                                              'À la une',
-                                                              showReferralGameCard:
-                                                                  true,
-                                                            ),
-                                                          );
-                                                        }
-
-                                                        return const SizedBox
-                                                            .shrink();
-                                                      },
-                                                    ),
-                                                    if (_model
-                                                            .listViewPagingController8
-                                                            ?.itemList ==
-                                                        null)
-                                                      Container(
-                                                        width: double.infinity,
-                                                        height: AppStyles
-                                                                .gameCardHeight +
-                                                            8.0,
-                                                        decoration:
-                                                            const BoxDecoration(),
-                                                        child: PagedListView<
-                                                            DocumentSnapshot<
-                                                                Object?>?,
-                                                            GamesRecord>.separated(
-                                                          pagingController: _model
-                                                              .setListViewController8(
-                                                            GamesRecord
-                                                                .collection
-                                                                .where(
-                                                                  'hasWinner',
-                                                                  isEqualTo:
-                                                                      false,
-                                                                )
-                                                                .where(
-                                                                  'prize_value',
-                                                                  isGreaterThan:
-                                                                      0,
-                                                                )
-                                                                .orderBy(
-                                                                    'prize_value',
-                                                                    descending:
-                                                                        true),
-                                                          ),
-                                                          padding:
-                                                              EdgeInsets.zero,
-                                                          primary: false,
-                                                          reverse: false,
-                                                          scrollDirection:
-                                                              Axis.horizontal,
-                                                          separatorBuilder:
-                                                              (context,
-                                                                  separatorIndex) {
-                                                            final items = _model
-                                                                    .listViewPagingController8
-                                                                    ?.itemList ??
-                                                                const <GamesRecord>[];
-                                                            final currentItemVisible =
-                                                                separatorIndex <
-                                                                        items
-                                                                            .length &&
-                                                                    _isGameVisibleForPlayer(
-                                                                        items[
-                                                                            separatorIndex]);
-                                                            final nextItemVisible =
-                                                                separatorIndex +
-                                                                            1 <
-                                                                        items
-                                                                            .length &&
-                                                                    _isGameVisibleForPlayer(items[
-                                                                        separatorIndex +
-                                                                            1]);
-
-                                                            if (!currentItemVisible ||
-                                                                !nextItemVisible) {
-                                                              return const SizedBox
-                                                                  .shrink();
-                                                            }
-
-                                                            return const SizedBox(
-                                                              width:
-                                                                  _homeHorizontalCardGap,
-                                                            );
-                                                          },
-                                                          builderDelegate:
-                                                              PagedChildBuilderDelegate<
-                                                                  GamesRecord>(
-                                                            // Customize what your widget looks like when it's loading the first page.
-                                                            firstPageProgressIndicatorBuilder:
-                                                                (_) =>
-                                                                    _buildHomeCarouselLoading(),
-                                                            // Customize what your widget looks like when it's loading another page.
-                                                            newPageProgressIndicatorBuilder:
-                                                                (_) =>
-                                                                    _buildHomeCarouselLoading(
-                                                              message:
-                                                                  'Chargement...',
-                                                            ),
-                                                            firstPageErrorIndicatorBuilder:
-                                                                (_) =>
-                                                                    _buildHomeCarouselError(
-                                                              error: _model
-                                                                  .listViewPagingController8
-                                                                  ?.error,
-                                                              onRetry: () => _model
-                                                                  .listViewPagingController8
-                                                                  ?.refresh(),
-                                                            ),
-                                                            newPageErrorIndicatorBuilder:
-                                                                (_) =>
-                                                                    _buildHomeCarouselError(
-                                                              error: _model
-                                                                  .listViewPagingController8
-                                                                  ?.error,
-                                                              onRetry: () => _model
-                                                                  .listViewPagingController8
-                                                                  ?.refresh(),
-                                                            ),
-                                                            noItemsFoundIndicatorBuilder:
-                                                                (_) =>
-                                                                    const SizedBox(
-                                                              height: AppStyles
-                                                                  .gameCardHeight,
-                                                              child:
-                                                                  ListEmptyComponentWidget(
-                                                                title:
-                                                                    'Liste vide',
-                                                                description:
-                                                                    'Il n\'y a pas de jeux pour le moment',
-                                                              ),
-                                                            ),
-                                                            itemBuilder: (context,
-                                                                _,
-                                                                listViewIndex) {
-                                                              final listViewGamesRecord = _model
-                                                                      .listViewPagingController8!
-                                                                      .itemList![
-                                                                  listViewIndex];
-                                                              if (!_isGameVisibleForPlayer(
-                                                                  listViewGamesRecord)) {
-                                                                return const SizedBox
-                                                                    .shrink();
-                                                              }
-                                                              return FutureBuilder<
-                                                                  EnseignesRecord>(
-                                                                future: _getCachedEnseigneFuture(
-                                                                    listViewGamesRecord
-                                                                        .enseigneId!),
-                                                                builder: (context,
-                                                                    enseigneSnapshot) {
-                                                                  final enseigne =
-                                                                      enseigneSnapshot
-                                                                          .data;
-                                                                  return _buildHomeGameCard(
-                                                                    game:
-                                                                        listViewGamesRecord,
-                                                                    enseigne:
-                                                                        enseigne,
-                                                                    prizeText: listViewGamesRecord.prizeValue ==
-                                                                            0
-                                                                        ? 'Gains instantan\u00E9s'
-                                                                        : _formatEuroAmount(
-                                                                            listViewGamesRecord.prizeValue),
-                                                                    endDateText: listViewGamesRecord.endDate !=
-                                                                            null
-                                                                        ? 'Jusqu\'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}'
-                                                                        : 'Jusqu\'au : -',
-                                                                    onTap:
-                                                                        () async {
-                                                                      await _openGameDetails(
-                                                                          listViewGamesRecord);
-                                                                    },
-                                                                  );
-                                                                },
-                                                              );
-                                                            },
-                                                          ),
-                                                        ),
-                                                      ),
-                                                  ].divide(const SizedBox(
-                                                      height: 5.0)),
-                                                ),
-                                              ),
-                                              Container(
-                                                width: double.infinity,
-                                                decoration:
-                                                    const BoxDecoration(),
-                                                child: Column(
-                                                  mainAxisSize:
-                                                      MainAxisSize.max,
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment
-                                                          .stretch,
-                                                  children: [
-                                                    Padding(
-                                                      padding:
-                                                          const EdgeInsetsDirectional
-                                                              .only(
-                                                        start:
-                                                            _homeSectionTitleLeftInset,
-                                                      ),
-                                                      child: Text(
-                                                        'NOUVEAUT\u00C9S',
-                                                        style:
-                                                            FlutterFlowTheme.of(
-                                                                    context)
-                                                                .titleLarge
-                                                                .override(
-                                                                  font: GoogleFonts
-                                                                      .interTight(
-                                                                    fontWeight: FlutterFlowTheme.of(
-                                                                            context)
-                                                                        .titleLarge
-                                                                        .fontWeight,
-                                                                    fontStyle: FlutterFlowTheme.of(
-                                                                            context)
-                                                                        .titleLarge
-                                                                        .fontStyle,
-                                                                  ),
-                                                                  letterSpacing:
-                                                                      0.0,
-                                                                  fontWeight: FlutterFlowTheme.of(
-                                                                          context)
-                                                                      .titleLarge
-                                                                      .fontWeight,
-                                                                  fontStyle: FlutterFlowTheme.of(
-                                                                          context)
-                                                                      .titleLarge
-                                                                      .fontStyle,
-                                                                ),
-                                                      ),
-                                                    ),
-                                                    Container(
-                                                      width: double.infinity,
-                                                      height: AppStyles
-                                                              .gameCardHeight +
-                                                          8.0,
-                                                      decoration:
-                                                          const BoxDecoration(
-                                                        color:
-                                                            Colors.transparent,
-                                                      ),
-                                                      child: Builder(
-                                                        builder: (context) {
-                                                          final newController =
-                                                              _model
-                                                                  .setListViewController9(
-                                                            GamesRecord
-                                                                .collection
-                                                                .where(
-                                                                  'hasWinner',
-                                                                  isEqualTo:
-                                                                      false,
-                                                                )
-                                                                .orderBy(
-                                                                    'created_time',
-                                                                    descending:
-                                                                        true),
-                                                          );
-                                                          final visibleGames =
-                                                              (newController
-                                                                          .itemList ??
-                                                                      const <GamesRecord>[])
-                                                                  .where(
-                                                                      _isGameVisibleForPlayer)
-                                                                  .toList();
-                                                          _logHomeGamesSection(
-                                                            'nouveautés',
-                                                            newController
-                                                                    .itemList ??
-                                                                const <GamesRecord>[],
-                                                            visibleGames,
-                                                          );
-
-                                                          if (newController
-                                                                  .itemList !=
-                                                              null) {
-                                                            return _buildHomeGamesCarousel(
-                                                              context,
-                                                              visibleGames,
-                                                              sectionName:
-                                                                  'Nouveautés',
-                                                              emptyTitle:
-                                                                  'Aucune nouveaut\u00E9',
-                                                              emptyDescription:
-                                                                  'Votre liste est actuellement vide',
-                                                            );
-                                                          }
-
-                                                          return const SizedBox
-                                                              .shrink();
-                                                        },
-                                                      ),
-                                                    ),
-                                                    if (_model
-                                                            .listViewPagingController9
-                                                            ?.itemList ==
-                                                        null)
-                                                      Container(
-                                                        width: double.infinity,
-                                                        height: AppStyles
-                                                            .gameCardHeight,
-                                                        decoration:
-                                                            const BoxDecoration(
-                                                          color: Colors
-                                                              .transparent,
-                                                        ),
-                                                        child: PagedListView<
-                                                            DocumentSnapshot<
-                                                                Object?>?,
-                                                            GamesRecord>.separated(
-                                                          pagingController: _model
-                                                              .setListViewController9(
-                                                            GamesRecord
-                                                                .collection
-                                                                .where(
-                                                                  'hasWinner',
-                                                                  isEqualTo:
-                                                                      false,
-                                                                )
-                                                                .orderBy(
-                                                                    'created_time',
-                                                                    descending:
-                                                                        true),
-                                                          ),
-                                                          padding:
-                                                              const EdgeInsets
-                                                                  .only(
-                                                                  right: 20.0),
-                                                          primary: false,
-                                                          reverse: false,
-                                                          scrollDirection:
-                                                              Axis.horizontal,
-                                                          separatorBuilder:
-                                                              (context,
-                                                                  separatorIndex) {
-                                                            final items = _model
-                                                                    .listViewPagingController9
-                                                                    ?.itemList ??
-                                                                const <GamesRecord>[];
-                                                            final currentItemVisible =
-                                                                separatorIndex <
-                                                                        items
-                                                                            .length &&
-                                                                    _isGameVisibleForPlayer(
-                                                                        items[
-                                                                            separatorIndex]);
-                                                            final nextItemVisible =
-                                                                separatorIndex +
-                                                                            1 <
-                                                                        items
-                                                                            .length &&
-                                                                    _isGameVisibleForPlayer(items[
-                                                                        separatorIndex +
-                                                                            1]);
-
-                                                            if (!currentItemVisible ||
-                                                                !nextItemVisible) {
-                                                              return const SizedBox
-                                                                  .shrink();
-                                                            }
-
-                                                            return const SizedBox(
-                                                              width:
-                                                                  _homeHorizontalCardGap,
-                                                            );
-                                                          },
-                                                          builderDelegate:
-                                                              PagedChildBuilderDelegate<
-                                                                  GamesRecord>(
-                                                            // Customize what your widget looks like when it's loading the first page.
-                                                            firstPageProgressIndicatorBuilder:
-                                                                (_) =>
-                                                                    _buildHomeCarouselLoading(),
-                                                            // Customize what your widget looks like when it's loading another page.
-                                                            newPageProgressIndicatorBuilder:
-                                                                (_) =>
-                                                                    _buildHomeCarouselLoading(
-                                                              message:
-                                                                  'Chargement...',
-                                                            ),
-                                                            firstPageErrorIndicatorBuilder:
-                                                                (_) =>
-                                                                    _buildHomeCarouselError(
-                                                              error: _model
-                                                                  .listViewPagingController9
-                                                                  ?.error,
-                                                              onRetry: () => _model
-                                                                  .listViewPagingController9
-                                                                  ?.refresh(),
-                                                            ),
-                                                            newPageErrorIndicatorBuilder:
-                                                                (_) =>
-                                                                    _buildHomeCarouselError(
-                                                              error: _model
-                                                                  .listViewPagingController9
-                                                                  ?.error,
-                                                              onRetry: () => _model
-                                                                  .listViewPagingController9
-                                                                  ?.refresh(),
-                                                            ),
-                                                            noItemsFoundIndicatorBuilder:
-                                                                (_) =>
-                                                                    const ListEmptyComponentWidget(
-                                                              title:
-                                                                  'Aucune nouveaut\u00E9',
-                                                              description:
-                                                                  'Votre liste est actuellement vide',
-                                                            ),
-                                                            itemBuilder: (context,
-                                                                _,
-                                                                listViewIndex) {
-                                                              final listViewGamesRecord = _model
-                                                                      .listViewPagingController9!
-                                                                      .itemList![
-                                                                  listViewIndex];
-                                                              if (!_isGameVisibleForPlayer(
-                                                                  listViewGamesRecord)) {
-                                                                return const SizedBox
-                                                                    .shrink();
-                                                              }
-                                                              return FutureBuilder<
-                                                                  EnseignesRecord>(
-                                                                future: _getCachedEnseigneFuture(
-                                                                    listViewGamesRecord
-                                                                        .enseigneId!),
-                                                                builder: (context,
-                                                                    enseigneSnapshot) {
-                                                                  final enseigne =
-                                                                      enseigneSnapshot
-                                                                          .data;
-                                                                  return _buildHomeGameCard(
-                                                                    game:
-                                                                        listViewGamesRecord,
-                                                                    enseigne:
-                                                                        enseigne,
-                                                                    prizeText: listViewGamesRecord.prizeValue ==
-                                                                            0
-                                                                        ? 'Gains instantan\u00E9s'
-                                                                        : _formatEuroAmount(
-                                                                            listViewGamesRecord.prizeValue),
-                                                                    endDateText: listViewGamesRecord.endDate !=
-                                                                            null
-                                                                        ? 'Jusqu\'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}'
-                                                                        : 'Jusqu\'au : -',
-                                                                    onTap:
-                                                                        () async {
-                                                                      await _openGameDetails(
-                                                                          listViewGamesRecord);
-                                                                    },
-                                                                  );
-                                                                },
-                                                              );
-                                                            },
-                                                          ),
-                                                        ),
-                                                      ),
-                                                  ].divide(const SizedBox(
-                                                      height: 5.0)),
-                                                ),
-                                              ),
-                                              Container(
-                                                decoration:
-                                                    const BoxDecoration(),
-                                                child: Builder(
-                                                  builder: (context) {
-                                                    final endingController = _model
-                                                        .setListViewController10(
-                                                      GamesRecord.collection
-                                                          .where(
-                                                            'hasWinner',
-                                                            isEqualTo: false,
-                                                          )
-                                                          .orderBy('end_date'),
-                                                    );
-                                                    final visibleGames =
-                                                        (endingController
-                                                                    .itemList ??
-                                                                const <GamesRecord>[])
-                                                            .where(
-                                                                _isGameVisibleForPlayer)
-                                                            .toList();
-                                                    _logHomeGamesSection(
-                                                      'bientôt finis',
-                                                      endingController
-                                                              .itemList ??
-                                                          const <GamesRecord>[],
-                                                      visibleGames,
-                                                    );
-
-                                                    if (endingController
-                                                            .itemList !=
-                                                        null) {
-                                                      return Column(
                                                         mainAxisSize:
                                                             MainAxisSize.max,
                                                         crossAxisAlignment:
@@ -4903,128 +5265,53 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                             width:
                                                                 double.infinity,
                                                             height: AppStyles
-                                                                .gameCardHeight,
+                                                                    .gameCardHeight +
+                                                                8.0,
                                                             decoration:
                                                                 const BoxDecoration(
                                                               color: Colors
                                                                   .transparent,
                                                             ),
-                                                            child:
-                                                                _buildHomeGamesCarousel(
-                                                              context,
-                                                              visibleGames,
-                                                              sectionName:
-                                                                  'Bientôt finis',
-                                                              emptyTitle:
-                                                                  'Aucun jeux',
-                                                              emptyDescription:
-                                                                  ' ',
-                                                            ),
-                                                          ),
-                                                        ].divide(const SizedBox(
-                                                            height: 5.0)),
-                                                      );
-                                                    }
-
-                                                    return const SizedBox
-                                                        .shrink();
-                                                  },
-                                                ),
-                                              ),
-                                              if (_model
-                                                      .listViewPagingController10
-                                                      ?.itemList ==
-                                                  null)
-                                                Container(
-                                                  decoration:
-                                                      const BoxDecoration(),
-                                                  child: Column(
-                                                    mainAxisSize:
-                                                        MainAxisSize.max,
-                                                    crossAxisAlignment:
-                                                        CrossAxisAlignment
-                                                            .stretch,
-                                                    children: [
-                                                      Text(
-                                                        'BIENT\u00D4T FINIS',
-                                                        style:
-                                                            FlutterFlowTheme.of(
-                                                                    context)
-                                                                .titleLarge
-                                                                .override(
-                                                                  font: GoogleFonts
-                                                                      .interTight(
-                                                                    fontWeight: FlutterFlowTheme.of(
-                                                                            context)
-                                                                        .titleLarge
-                                                                        .fontWeight,
-                                                                    fontStyle: FlutterFlowTheme.of(
-                                                                            context)
-                                                                        .titleLarge
-                                                                        .fontStyle,
-                                                                  ),
-                                                                  letterSpacing:
-                                                                      0.0,
-                                                                  fontWeight: FlutterFlowTheme.of(
-                                                                          context)
-                                                                      .titleLarge
-                                                                      .fontWeight,
-                                                                  fontStyle: FlutterFlowTheme.of(
-                                                                          context)
-                                                                      .titleLarge
-                                                                      .fontStyle,
-                                                                ),
-                                                      ),
-                                                      Container(
-                                                        width: double.infinity,
-                                                        height: AppStyles
-                                                                .gameCardHeight +
-                                                            8.0,
-                                                        decoration:
-                                                            const BoxDecoration(
-                                                          color: Colors
-                                                              .transparent,
-                                                        ),
-                                                        child: PagedListView<
-                                                            DocumentSnapshot<
-                                                                Object?>?,
-                                                            GamesRecord>.separated(
-                                                          pagingController: _model
-                                                              .setListViewController10(
-                                                            GamesRecord
-                                                                .collection
-                                                                .where(
-                                                                  'hasWinner',
-                                                                  isEqualTo:
-                                                                      false,
-                                                                )
-                                                                .orderBy(
-                                                                    'end_date'),
-                                                          ),
-                                                          padding:
-                                                              const EdgeInsets
-                                                                  .only(
-                                                                  right: 20.0),
-                                                          primary: false,
-                                                          reverse: false,
-                                                          scrollDirection:
-                                                              Axis.horizontal,
-                                                          separatorBuilder:
-                                                              (context,
-                                                                  separatorIndex) {
-                                                            final items = _model
-                                                                    .listViewPagingController10
-                                                                    ?.itemList ??
-                                                                const <GamesRecord>[];
-                                                            final currentItemVisible =
-                                                                separatorIndex <
+                                                            child: PagedListView<
+                                                                DocumentSnapshot<
+                                                                    Object?>?,
+                                                                GamesRecord>.separated(
+                                                              pagingController:
+                                                                  _model
+                                                                      .setListViewController10(
+                                                                GamesRecord
+                                                                    .collection
+                                                                    .where(
+                                                                      'hasWinner',
+                                                                      isEqualTo:
+                                                                          false,
+                                                                    )
+                                                                    .orderBy(
+                                                                        'end_date'),
+                                                              ),
+                                                              padding:
+                                                                  const EdgeInsets
+                                                                      .only(
+                                                                      right:
+                                                                          20.0),
+                                                              primary: false,
+                                                              reverse: false,
+                                                              scrollDirection:
+                                                                  Axis.horizontal,
+                                                              separatorBuilder:
+                                                                  (context,
+                                                                      separatorIndex) {
+                                                                final items = _model
+                                                                        .listViewPagingController10
+                                                                        ?.itemList ??
+                                                                    const <GamesRecord>[];
+                                                                final currentItemVisible = separatorIndex <
                                                                         items
                                                                             .length &&
                                                                     _isGameVisibleForPlayer(
                                                                         items[
                                                                             separatorIndex]);
-                                                            final nextItemVisible =
-                                                                separatorIndex +
+                                                                final nextItemVisible = separatorIndex +
                                                                             1 <
                                                                         items
                                                                             .length &&
@@ -5032,137 +5319,142 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                         separatorIndex +
                                                                             1]);
 
-                                                            if (!currentItemVisible ||
-                                                                !nextItemVisible) {
-                                                              return const SizedBox
-                                                                  .shrink();
-                                                            }
+                                                                if (!currentItemVisible ||
+                                                                    !nextItemVisible) {
+                                                                  return const SizedBox
+                                                                      .shrink();
+                                                                }
 
-                                                            return const SizedBox(
-                                                              width:
-                                                                  _homeHorizontalCardGap,
-                                                            );
-                                                          },
-                                                          builderDelegate:
-                                                              PagedChildBuilderDelegate<
-                                                                  GamesRecord>(
-                                                            // Customize what your widget looks like when it's loading the first page.
-                                                            firstPageProgressIndicatorBuilder:
-                                                                (_) =>
-                                                                    _buildHomeCarouselLoading(),
-                                                            // Customize what your widget looks like when it's loading another page.
-                                                            newPageProgressIndicatorBuilder:
-                                                                (_) =>
-                                                                    _buildHomeCarouselLoading(
-                                                              message:
-                                                                  'Chargement...',
-                                                            ),
-                                                            firstPageErrorIndicatorBuilder:
-                                                                (_) =>
-                                                                    _buildHomeCarouselError(
-                                                              error: _model
-                                                                  .listViewPagingController10
-                                                                  ?.error,
-                                                              onRetry: () => _model
-                                                                  .listViewPagingController10
-                                                                  ?.refresh(),
-                                                            ),
-                                                            newPageErrorIndicatorBuilder:
-                                                                (_) =>
-                                                                    _buildHomeCarouselError(
-                                                              error: _model
-                                                                  .listViewPagingController10
-                                                                  ?.error,
-                                                              onRetry: () => _model
-                                                                  .listViewPagingController10
-                                                                  ?.refresh(),
-                                                            ),
-                                                            noItemsFoundIndicatorBuilder:
-                                                                (_) =>
-                                                                    const ListEmptyComponentWidget(
-                                                              title:
-                                                                  'Aucun jeux',
-                                                              description: ' ',
-                                                            ),
-                                                            itemBuilder: (context,
-                                                                _,
-                                                                listViewIndex) {
-                                                              final listViewGamesRecord = _model
-                                                                      .listViewPagingController10!
-                                                                      .itemList![
-                                                                  listViewIndex];
-                                                              if (!_isGameVisibleForPlayer(
-                                                                  listViewGamesRecord)) {
-                                                                return const SizedBox
-                                                                    .shrink();
-                                                              }
-                                                              return FutureBuilder<
-                                                                  EnseignesRecord>(
-                                                                future: _getCachedEnseigneFuture(
-                                                                    listViewGamesRecord
-                                                                        .enseigneId!),
-                                                                builder: (context,
-                                                                    enseigneSnapshot) {
-                                                                  final enseigne =
-                                                                      enseigneSnapshot
-                                                                          .data;
-                                                                  return _buildHomeGameCard(
-                                                                    game:
-                                                                        listViewGamesRecord,
-                                                                    enseigne:
-                                                                        enseigne,
-                                                                    prizeText: listViewGamesRecord.prizeValue ==
-                                                                            0
-                                                                        ? 'Gains instantan\u00E9s'
-                                                                        : _formatEuroAmount(
-                                                                            listViewGamesRecord.prizeValue),
-                                                                    endDateText: listViewGamesRecord.endDate !=
-                                                                            null
-                                                                        ? 'Jusqu\'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}'
-                                                                        : 'Jusqu\'au : -',
-                                                                    onTap:
-                                                                        () async {
-                                                                      await _openGameDetails(
-                                                                          listViewGamesRecord);
+                                                                return const SizedBox(
+                                                                  width:
+                                                                      _homeHorizontalCardGap,
+                                                                );
+                                                              },
+                                                              builderDelegate:
+                                                                  PagedChildBuilderDelegate<
+                                                                      GamesRecord>(
+                                                                // Customize what your widget looks like when it's loading the first page.
+                                                                firstPageProgressIndicatorBuilder:
+                                                                    (_) =>
+                                                                        _buildHomeCarouselLoading(),
+                                                                // Customize what your widget looks like when it's loading another page.
+                                                                newPageProgressIndicatorBuilder:
+                                                                    (_) =>
+                                                                        _buildHomeCarouselLoading(
+                                                                  message:
+                                                                      'Chargement...',
+                                                                ),
+                                                                firstPageErrorIndicatorBuilder:
+                                                                    (_) =>
+                                                                        _buildHomeCarouselError(
+                                                                  error: _model
+                                                                      .listViewPagingController10
+                                                                      ?.error,
+                                                                  onRetry: () => _model
+                                                                      .listViewPagingController10
+                                                                      ?.refresh(),
+                                                                ),
+                                                                newPageErrorIndicatorBuilder:
+                                                                    (_) =>
+                                                                        _buildHomeCarouselError(
+                                                                  error: _model
+                                                                      .listViewPagingController10
+                                                                      ?.error,
+                                                                  onRetry: () => _model
+                                                                      .listViewPagingController10
+                                                                      ?.refresh(),
+                                                                ),
+                                                                noItemsFoundIndicatorBuilder:
+                                                                    (_) =>
+                                                                        const ListEmptyComponentWidget(
+                                                                  title:
+                                                                      'Aucun jeux',
+                                                                  description:
+                                                                      ' ',
+                                                                ),
+                                                                itemBuilder:
+                                                                    (context, _,
+                                                                        listViewIndex) {
+                                                                  final listViewGamesRecord = _model
+                                                                          .listViewPagingController10!
+                                                                          .itemList![
+                                                                      listViewIndex];
+                                                                  if (!_isGameVisibleForPlayer(
+                                                                      listViewGamesRecord)) {
+                                                                    return const SizedBox
+                                                                        .shrink();
+                                                                  }
+                                                                  return FutureBuilder<
+                                                                      EnseignesRecord>(
+                                                                    future: _getCachedEnseigneFuture(
+                                                                        listViewGamesRecord
+                                                                            .enseigneId!),
+                                                                    builder:
+                                                                        (context,
+                                                                            enseigneSnapshot) {
+                                                                      final enseigne =
+                                                                          enseigneSnapshot
+                                                                              .data;
+                                                                      return _buildHomeGameCard(
+                                                                        game:
+                                                                            listViewGamesRecord,
+                                                                        enseigne:
+                                                                            enseigne,
+                                                                        prizeText: listViewGamesRecord.prizeValue ==
+                                                                                0
+                                                                            ? 'Gains instantan\u00E9s'
+                                                                            : _formatEuroAmount(listViewGamesRecord.prizeValue),
+                                                                        endDateText: listViewGamesRecord.endDate !=
+                                                                                null
+                                                                            ? 'Jusqu\'au : ${dateTimeFormat('d/M/y', listViewGamesRecord.endDate, locale: FFLocalizations.of(context).languageCode)}'
+                                                                            : 'Jusqu\'au : -',
+                                                                        onTap:
+                                                                            () async {
+                                                                          await _openGameDetails(
+                                                                              listViewGamesRecord);
+                                                                        },
+                                                                      );
                                                                     },
                                                                   );
                                                                 },
-                                                              );
-                                                            },
+                                                              ),
+                                                            ),
                                                           ),
-                                                        ),
+                                                        ].divide(const SizedBox(
+                                                            height: 5.0)),
                                                       ),
-                                                    ].divide(const SizedBox(
-                                                        height: 5.0)),
-                                                  ),
-                                                ),
-                                            ].divide(
-                                                const SizedBox(height: 3.0)),
-                                          ),
-                                        ),
-                                      );
-                                    }
-                                  },
+                                                    ),
+                                                  _buildMerchantReferralZone(
+                                                      context),
+                                                  _buildAdHomeReferralBannerZone(
+                                                      context),
+                                                ].divide(const SizedBox(
+                                                    height: 3.0)),
+                                              ),
+                                            ),
+                                          );
+                                        }
+                                      },
+                                    ),
+                                  ),
                                 ),
-                              ),
-                            ),
-                        ].divide(const SizedBox(height: 20.0)),
+                            ].divide(const SizedBox(height: 20.0)),
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                  Align(
-                    alignment: const AlignmentDirectional(0.0, 1.0),
-                    child: wrapWithModel(
-                      model: _model.customNavBarJoueurModel,
-                      updateCallback: () => safeSetState(() {}),
-                      child: const CustomNavBarJoueurWidget(
-                        indexActive: 1,
+                      Align(
+                        alignment: const AlignmentDirectional(0.0, 1.0),
+                        child: wrapWithModel(
+                          model: _model.customNavBarJoueurModel,
+                          updateCallback: () => safeSetState(() {}),
+                          child: const CustomNavBarJoueurWidget(
+                            indexActive: 1,
+                          ),
+                        ),
                       ),
-                    ),
+                    ],
                   ),
-                ],
-              ),
-            ),
+                ),
               ),
               // Rappel discret "Bonus fidelite", pastille ronde a cheval
               // entre le header (fixe) et le corps de l'app, sous la

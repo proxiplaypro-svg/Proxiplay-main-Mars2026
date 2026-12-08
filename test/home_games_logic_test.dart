@@ -81,6 +81,26 @@ void main() {
     });
   });
 
+  group('isGameHiddenFromPlayer', () {
+    test('REGRESSION: a draft game (visible_public:false) must be hidden', () {
+      expect(
+        isGameHiddenFromPlayer({'visible_public': false}),
+        isTrue,
+        reason: 'a game still in the instant-winners-generation window '
+            '(visible_public:false) must never show up in player carousels',
+      );
+    });
+
+    test('a published game (visible_public:true) stays visible', () {
+      expect(isGameHiddenFromPlayer({'visible_public': true}), isFalse);
+    });
+
+    test('no regression: a legacy game without the field stays visible '
+        '(same "absent = public" convention as the admin console)', () {
+      expect(isGameHiddenFromPlayer(<String, dynamic>{}), isFalse);
+    });
+  });
+
   group('mergePagedStreamItems', () {
     test('fills an initially empty cached page when server items arrive later', () {
       final merged = mergePagedStreamItems<_FakeItem>(

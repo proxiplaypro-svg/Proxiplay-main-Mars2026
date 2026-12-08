@@ -4,24 +4,86 @@ const crypto = require("crypto");
 const nodemailer = require("nodemailer");
 const {isFunctionsEmulator} = require("./lib/emulator_runtime");
 admin.initializeApp();
+exports.setMarketingConsent = require('./marketing_consent').setMarketingConsent;
+exports.adminCorrectPlayerBirthday = require('./player_birthday_correction').adminCorrectPlayerBirthday;
+exports.adminPublishMerchantReferralConditions = require('./merchant_referral_conditions').adminPublishMerchantReferralConditions;
+exports.adminSetMerchantReferralReward = require('./merchant_referral_reward').adminSetMerchantReferralReward;
+exports.adminDeletePlayerAccount = require('./admin_player_deletion').adminDeletePlayerAccount;
 exports.notifyPartnerPrize = require('./partner_prize_delivery').notifyPartnerPrize;
 exports.deliverPartnerPrizeDigests = require('./partner_prize_delivery').deliverPartnerPrizeDigests;
 const {shopOwnerRef,ownsPrize}=require('./merchant_ownership');
 const {shouldNotifyMerchantForPrize,merchantNotificationSkipReason}=require('./prize_merchant_notification_policy');
 exports.getMerchantPrizes=require('./merchant_prizes').getMerchantPrizes;
+exports.searchMerchantPrizeCodes=require('./merchant_prizes').searchMerchantPrizeCodes;
+exports.syncPrizeSearchCode=require('./merchant_prizes').syncPrizeSearchCode;
 exports.syncPrizeLotSnapshot = require('./prize_lot_snapshot').syncPrizeLotSnapshot;
 exports.getMerchantGames = require('./merchant_games').getMerchantGames;
 exports.syncPublicPrizeWinner = require("./public_winners").syncPublicPrizeWinner;
+
+// Paiement commercant Stripe (proxiplay.fr) -- hors perimetre app mobile.
+exports.createMerchantCheckoutSession = require('./merchant_checkout').createMerchantCheckoutSession;
+exports.stripeWebhook = require('./stripe_webhook').stripeWebhook;
+exports.createMerchantBillingPortalSession =
+  require('./merchant_billing_portal').createMerchantBillingPortalSession;
+exports.listMerchantInvoices = require('./merchant_billing_portal').listMerchantInvoices;
+exports.getMerchantBillingAccount = require('./merchant_billing_account').getMerchantBillingAccount;
+exports.adminSetMerchantManualAccess =
+  require('./merchant_referral_engine').adminSetMerchantManualAccess;
+exports.generateMerchantReferralCode =
+  require('./merchant_referral_engine').generateMerchantReferralCode;
+exports.adminApproveMerchantReferral =
+  require('./merchant_referral_engine').adminApproveMerchantReferral;
+exports.adminRejectMerchantReferral =
+  require('./merchant_referral_engine').adminRejectMerchantReferral;
+exports.adminMarkMerchantReferralPaid =
+  require('./merchant_referral_engine').adminMarkMerchantReferralPaid;
+exports.adminSetMerchantCustomOffer =
+  require('./merchant_referral_engine').adminSetMerchantCustomOffer;
+// Parrainage commercant a l'inscription (code ambassadeur), distinct du
+// parrainage joueur, et confirmation manuelle du premier abonnement paye.
+exports.adminConfirmMerchantFirstPayment =
+  require('./merchant_referral_engine').adminConfirmMerchantFirstPayment;
+exports.createMerchantAccountWithReferral =
+  require('./merchant_signup_referral').createMerchantAccountWithReferral;
+exports.resumeMerchantSignupReferral =
+  require('./merchant_signup_referral').resumeMerchantSignupReferral;
+exports.listMerchantOffers = functions
+  .region("us-central1")
+  .runWith({timeoutSeconds: 10, memory: "128MB"})
+  .https.onCall(() => ({offers: require('./merchant_offers').publicOfferCatalog()}));
+
+// Systeme publicitaire ProxiPlay (vendu en direct, pas AdMob).
+exports.recordAdEvent = require('./ad_system').recordAdEvent;
+exports.getRestrictedAdCreative = require('./ad_system').getRestrictedAdCreative;
+
+// Destination cliquable d'une notification push (jeu/commerce/ecran interne/URL).
+const {
+  resolveNotificationDestination,
+  buildGameDestinationFromRefs,
+  buildInternalDestination,
+} = require('./notification_destination');
 const participateInGameTransaction = require("./participate_in_game_transaction.js");
 const {
   expandSecondaryPrizes,
   planInstantWinnerReconciliation,
   toMillis,
 } = require("./lib/instant_winners_core");
+
+// Firestore transactions are atomic but capped at 500 writes. Leave room for
+// a publication update and future bookkeeping instead of silently chunking a
+// calendar rewrite into partial commits.
+const MAX_INSTANT_WINNER_RECONCILIATION_WRITES = 450;
 const {sendTextEmail} = require("./lib/notifications/email_sender");
+const {readSmtpConfig} = require("./lib/notifications/smtp_config");
 const {
   queuePushNotificationRequest,
 } = require("./push_notification_request.js");
+const {
+  isPlayersGroupRecipient,
+  kPlayersUserGroup,
+  matchesTargetUserGroup,
+  selectPlayersGroupTokens,
+} = require("./push_target_groups");
 const {
   getMonthlyChallengeStateCallable,
   getMonthlyChallengesStateCallable,
@@ -135,6 +197,7 @@ const generateInstantWinnersForGameCallable = functions
 
     const startDateMs = toMillis(gameData.start_date);
     const endDateMs = toMillis(gameData.end_date);
+    const serverNowMs = Date.now();
     const expandedSecondaryPrizes = expandSecondaryPrizes(gameData.secondary_prizes);
 
     if (expandedSecondaryPrizes.length === 0) {
@@ -184,6 +247,7 @@ const generateInstantWinnersForGameCallable = functions
         endDateMs,
         secondaryPrizes: gameData.secondary_prizes,
         existingEntries: [],
+        nowMs: serverNowMs,
       });
     } catch (error) {
       throw new functions.https.HttpsError(
@@ -203,6 +267,7 @@ const generateInstantWinnersForGameCallable = functions
       }
 
       const freshGameData = freshGameSnap.data() || {};
+      const transactionNowMs = Date.now();
       const freshPlan = planInstantWinnerReconciliation({
         gameId,
         startDateMs: toMillis(freshGameData.start_date),
@@ -212,10 +277,11 @@ const generateInstantWinnersForGameCallable = functions
           id: doc.id,
           ...doc.data(),
         })),
+        nowMs: transactionNowMs,
       });
       const hasAssignedInstantWinner = existingSnap.docs.some((doc) => {
         const data = doc.data() || {};
-        return data.hasWinner === true || !!data.player_id;
+        return data.hasWinner === true || data.claimed === true || !!data.player_id;
       });
       const freshStartDateMs = toMillis(freshGameData.start_date);
       const freshGameAlreadyStarted =
@@ -228,7 +294,9 @@ const generateInstantWinnersForGameCallable = functions
       // gagnant, meme lors d'une premiere generation : le resultat du jeu
       // est deja fige, en generer maintenant reviendrait a choisir un
       // gagnant a coup sur.
-      if (freshGameAlreadyEnded && freshPlan.missingPayloads.length > 0) {
+      const scheduledWriteCount =
+        freshPlan.missingPayloads.length + freshPlan.replacementPayloads.length;
+      if (freshGameAlreadyEnded && scheduledWriteCount > 0) {
         throw new functions.https.HttpsError(
           "failed-precondition",
           "Instant winners cannot be generated for a game that has already ended.",
@@ -248,7 +316,7 @@ const generateInstantWinnersForGameCallable = functions
         !isFreshGeneration &&
         !isCallerAdmin &&
         freshGameAlreadyStarted &&
-        freshPlan.missingPayloads.length > 0
+        scheduledWriteCount > 0
       ) {
         throw new functions.https.HttpsError(
           "failed-precondition",
@@ -262,6 +330,22 @@ const generateInstantWinnersForGameCallable = functions
           "Instant winners cannot be changed after a secondary prize has been assigned.",
         );
       }
+
+      const deleteDocIds = new Set(freshPlan.deleteEntries.map((entry) => entry.id));
+      freshPlan.replacementPayloads.forEach(({docId, previousDocId}) => {
+        if (previousDocId && previousDocId !== docId) deleteDocIds.add(previousDocId);
+      });
+      const mutationCount = deleteDocIds.size + scheduledWriteCount;
+      if (mutationCount > MAX_INSTANT_WINNER_RECONCILIATION_WRITES) {
+        throw new functions.https.HttpsError(
+          "failed-precondition",
+          "Too many instant winners to reconcile atomically. Reduce the calendar size or use a dedicated migration.",
+        );
+      }
+
+      deleteDocIds.forEach((docId) => {
+        transaction.delete(instantWinnersRef.doc(docId));
+      });
 
       freshPlan.missingPayloads.forEach(({docId, payload}) => {
         logHasWinnerWrite({
@@ -280,6 +364,7 @@ const generateInstantWinnersForGameCallable = functions
           date: admin.firestore.Timestamp.fromMillis(payload.dateMs),
           hasWinner: false,
           claimed: false,
+          configuration_fingerprint: freshPlan.configurationFingerprint,
           secondary_prize_index: payload.secondary_prize_index,
           secondary_prize_occurrence_index:
             payload.secondary_prize_occurrence_index,
@@ -293,12 +378,27 @@ const generateInstantWinnersForGameCallable = functions
         });
       });
 
-      // Un jeu duplique (bug de creation) puis nettoye peut avoir des lots
-      // instant_winners generes avec l'ancienne description du jeu d'origine.
-      // On rattrape ici le texte des occurrences pas encore gagnees pour
-      // qu'il suive la description actuelle du jeu.
-      freshPlan.staleTextEntries.forEach(({docId, patch}) => {
-        transaction.update(instantWinnersRef.doc(docId), patch);
+      // A non-assigned occurrence belongs to the current configuration, not
+      // to the first configuration that happened to create its document.
+      // set() deliberately replaces the whole document: an emptied
+      // presentation must remove its former snapshot too.
+      freshPlan.replacementPayloads.forEach(({docId, payload}) => {
+        transaction.set(instantWinnersRef.doc(docId), {
+          date: admin.firestore.Timestamp.fromMillis(payload.dateMs),
+          hasWinner: false,
+          claimed: false,
+          configuration_fingerprint: freshPlan.configurationFingerprint,
+          secondary_prize_index: payload.secondary_prize_index,
+          secondary_prize_occurrence_index:
+            payload.secondary_prize_occurrence_index,
+          secondary_prize_name: payload.secondary_prize_name,
+          ...(payload.secondary_prize_presentation
+            ? {
+                secondary_prize_presentation:
+                  payload.secondary_prize_presentation,
+              }
+            : {}),
+        });
       });
 
       // Publication serveur, dans la meme transaction que la creation des
@@ -321,7 +421,7 @@ const generateInstantWinnersForGameCallable = functions
         const previouslyAutoPublished =
           freshGameData.visible_public_auto_published === true;
         const calendarComplete =
-          freshPlan.existingCount + freshPlan.missingPayloads.length >=
+          freshPlan.preservedEntries.length + scheduledWriteCount >=
           freshPlan.desiredCount;
         if (alreadyPublished) {
           published = true;
@@ -340,11 +440,14 @@ const generateInstantWinnersForGameCallable = functions
 
       return {
         desiredCount: freshPlan.desiredCount,
-        existingCount: freshPlan.existingCount,
-        createdCount: freshPlan.missingPayloads.length,
-        refreshedTextCount: freshPlan.staleTextEntries.length,
+        existingCount: freshPlan.preservedEntries.length,
+        totalExistingCount: freshPlan.existingCount,
+        createdCount: scheduledWriteCount,
+        deletedCount: deleteDocIds.size,
+        refreshedTextCount: 0,
         duplicateExistingKeys: freshPlan.duplicateExistingKeys,
         unexpectedExistingCount: freshPlan.unexpectedExistingEntries.length,
+        assignedConflictCount: freshPlan.assignedConflicts.length,
         hasAssignedInstantWinner,
         published,
       };
@@ -356,17 +459,18 @@ const generateInstantWinnersForGameCallable = functions
       status:
         transactionResult.createdCount > 0
           ? transactionResult.existingCount > 0
-            ? "completed_missing_occurrences"
+            ? "reconciled"
             : "created"
-          : transactionResult.refreshedTextCount > 0
-            ? "refreshed_stale_text"
-            : "already_complete",
+          : "already_complete",
       createdCount: transactionResult.createdCount,
       refreshedTextCount: transactionResult.refreshedTextCount,
       desiredCount: transactionResult.desiredCount,
       existingCount: transactionResult.existingCount,
+      totalExistingCount: transactionResult.totalExistingCount,
+      deletedCount: transactionResult.deletedCount,
       duplicateExistingKeys: transactionResult.duplicateExistingKeys,
       unexpectedExistingCount: transactionResult.unexpectedExistingCount,
+      assignedConflictCount: transactionResult.assignedConflictCount,
       hasAssignedInstantWinner: transactionResult.hasAssignedInstantWinner,
       published: transactionResult.published,
       idStrategy:
@@ -1015,6 +1119,13 @@ async function queueFavoriteMerchantNewGameNotifications(gameDoc, gameData) {
     return;
   }
 
+  // Destination cliquable : le jeu concerne (meme reference pour tous les
+  // destinataires de cette notification).
+  const gameDestination = buildGameDestinationFromRefs({
+    gameRef: gameDoc.ref,
+    enseigneRef,
+  });
+
   const favoriteSnap = await firestore
     .collectionGroup("favorite_enseignes")
     .where("enseigne_id", "==", enseigneRef)
@@ -1058,6 +1169,8 @@ async function queueFavoriteMerchantNewGameNotifications(gameDoc, gameData) {
           : `Un commer\u00E7ant favori vient de publier ${gameName}.`,
         userUid,
         createdBy: `system/favorite_merchant_new_game/${gameDoc.id}`,
+        initialPageName: gameDestination.initialPageName,
+        parameterData: gameDestination.parameterData,
       });
 
       if (queuedNow) {
@@ -1089,6 +1202,12 @@ async function queueFollowedGameEndingSoonNotifications(gameDoc, config) {
     console.log(`[followedGameEndingSoon] game=${gameId} disabled in config, skipping`);
     return;
   }
+
+  // Destination cliquable : le jeu qui se termine bientot.
+  const gameDestination = buildGameDestinationFromRefs({
+    gameRef: gameDoc.ref,
+    enseigneRef: toDocRef(gameData.enseigne_id),
+  });
 
   // Récupérer city du commerce si filtrage activé
   let enseigneCity = null;
@@ -1176,6 +1295,8 @@ async function queueFollowedGameEndingSoonNotifications(gameDoc, config) {
         body: notificationBody,
         userUid,
         createdBy: `system/game_ending/${gameId}`,
+        initialPageName: gameDestination.initialPageName,
+        parameterData: gameDestination.parameterData,
       });
 
       if (queuedNow) {
@@ -1336,6 +1457,8 @@ function buildDailyTickerWinnerMessage(firstName, prizeName, enseigneName) {
  * Reset player daily parts at midnight France time.
  * - Sets users.remaining_part to 3
  * - Sets users.part_last_update to server timestamp
+ * - Never touches users.bonus_part: bonus plays are kept without limit
+ *   (play_balance.js). Only the two fields above are written.
  * - Paginates users and commits in Firestore-safe batch sizes
  */
 exports.resetDailyRemainingParts = functions.pubsub
@@ -2008,7 +2131,7 @@ function buildMerchantName(ownerData) {
 }
 
 function getSmtpSettings() {
-  const smtpConfig = functions.config().smtp || {};
+  const smtpConfig = readSmtpConfig();
   const host = getTrimmedString(smtpConfig.host);
   const port = Number(smtpConfig.port || 587);
   const secure = toBoolean(smtpConfig.secure, port === 465);
@@ -2182,6 +2305,8 @@ async function queuePrizePushNotification({
   body,
   userRefPath,
   createdBy = "system/prize_notifications",
+  initialPageName = "",
+  parameterData = "",
 }) {
   const ref = firestore.collection(kPushNotificationsCollection).doc(docId);
   const existing = await ref.get();
@@ -2194,6 +2319,8 @@ async function queuePrizePushNotification({
       body,
       userRefs: userRefPath,
       createdBy,
+      initialPageName,
+      parameterData,
     }),
   );
 }
@@ -4372,6 +4499,22 @@ exports.createAdminPushNotification = functions.https.onCall(
     const userRefs = Array.isArray(data.userRefs)
       ? data.userRefs.map((s) => (s || "").toString().trim()).filter((s) => s)
       : [];
+    if (userRefs.some((path) => !/^users\/[^/]+$/.test(path))) {
+      throw new functions.https.HttpsError("invalid-argument", "Invalid user reference");
+    }
+    const audienceMode = data.audienceMode || (userRefs.length ? "single" : "all");
+    const segmentId = data.segmentId || "All";
+    if (!["all", "single", "segment"].includes(audienceMode) ||
+        (audienceMode === "single" && userRefs.length !== 1) ||
+        (audienceMode !== "single" && userRefs.length !== 0)) {
+      throw new functions.https.HttpsError("invalid-argument", "Invalid audience");
+    }
+    const allowedSegments = new Set([
+      "ios_inactifs_j7", "inactifs_j30", "nouveaux_j7", "ambassadeurs",
+    ]);
+    if (audienceMode === "segment" && !allowedSegments.has(segmentId)) {
+      throw new functions.https.HttpsError("invalid-argument", "Unsupported segment");
+    }
     const scheduledTimeMs = data.scheduledTimeMs;
     const repeatEveryMinutes = data.repeatEveryMinutes;
     const repeatCount = data.repeatCount;
@@ -4383,16 +4526,31 @@ exports.createAdminPushNotification = functions.https.onCall(
       );
     }
 
+    // La destination est resolue (et validee) une fois, a la creation, pour
+    // qu'une notification programmee la conserve jusqu'a l'envoi : elle est
+    // deja ecrite dans initial_page_name/parameter_data du document.
+    const {initialPageName, parameterData} = await resolveNotificationDestination({
+      destinationType: data.destinationType,
+      destinationId: data.destinationId,
+    });
+
     const doc = {
       ...buildPushNotificationRequestData({
         title,
         body,
         imageUrl,
-        targetAudience: targetDevice, // existing field (device_type)
-        targetUserGroup, // new field (role targeting)
+        initialPageName,
+        parameterData,
+        targetAudience: audienceMode === "segment" ? "All" : targetDevice,
+        targetUserGroup: audienceMode === "segment" ? "All" : targetUserGroup,
         userRefs: userRefs.length ? userRefs.join(",") : "",
         createdBy: `users/${context.auth.uid}`,
       }),
+      admin_campaign_version: 2,
+      audience_mode: audienceMode,
+      segment_id: audienceMode === "segment" ? segmentId : "",
+      targeted_players: null,
+      players_with_token: null,
       ...(Number.isFinite(repeatEveryMinutes)
         ? { repeat_every_minutes: Number(repeatEveryMinutes) }
         : {}),
@@ -4411,6 +4569,89 @@ exports.createAdminPushNotification = functions.https.onCall(
   },
 );
 
+function matchesAdminCampaignSegment(user, segment, now) {
+  const text = (value) => typeof value === "string" ? value.toLowerCase() : "";
+  const millis = (value) => value && typeof value.toMillis === "function" ? value.toMillis() : 0;
+  const last = millis(user.last_real_activity_at);
+  const created = millis(user.created_time || user.created_at);
+  const j7 = now - 7 * 86400000;
+  switch (segment) {
+    case "ios_inactifs_j7":
+      return text(user.platform || user.device_platform || user.os).includes("ios") && (!last || last < j7);
+    case "inactifs_j30": return !last || last < now - 30 * 86400000;
+    case "nouveaux_j7": return created >= j7;
+    case "ambassadeurs": return Number(user.referralCount || user.referrals_count || user.accepted_referrals_count || 0) >= 5;
+    default: return false;
+  }
+}
+
+async function sendAdminCampaign(ref, {sendMulticast} = {}) {
+  const claimed = await firestore.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) return null;
+    const data = snap.data();
+    if (data.admin_campaign_version !== 2 || !["started", "scheduled"].includes(data.status)) return null;
+    if (data.status === "scheduled" && data.scheduled_time?.toMillis() > Date.now()) return null;
+    tx.update(ref, {status: "sending", send_started_at: admin.firestore.FieldValue.serverTimestamp()});
+    return data;
+  });
+  if (!claimed) return;
+  if (isFunctionsEmulator() && !sendMulticast) {
+    await ref.update({status: "suppressed_local", num_sent: 0, num_failed: 0});
+    return;
+  }
+  try {
+    const now = Date.now();
+    const users = claimed.audience_mode === "single"
+      ? await firestore.getAll(firestore.doc(claimed.user_refs))
+      : (await firestore.collection("users").get()).docs;
+    const selected = users.filter((doc) => {
+      if (!doc.exists) return false;
+      if (claimed.audience_mode === "single") return true;
+      if (["admin", "commercant"].includes(doc.data().user_role)) return false;
+      return claimed.audience_mode !== "segment" || matchesAdminCampaignSegment(doc.data(), claimed.segment_id, now);
+    });
+    const selectedIds = new Set(selected.map((doc) => doc.id));
+    const tokenDocs = await firestore.collectionGroup(kFcmTokensCollection).get();
+    const playerIdsWithToken = new Set();
+    const tokens = new Set();
+    for (const doc of tokenDocs.docs) {
+      const uid = doc.ref.parent.parent?.id;
+      const value = doc.data().fcm_token;
+      if (selectedIds.has(uid) && typeof value === "string" && value.trim()) {
+        playerIdsWithToken.add(uid);
+        tokens.add(value.trim());
+      }
+    }
+    const tokenList = [...tokens];
+    await ref.update({targeted_players: selected.length, players_with_token: playerIdsWithToken.size,
+      attempted_tokens: tokenList.length});
+    if (!tokenList.length) {
+      await ref.update({status: "failed", num_sent: 0, num_failed: 0, error: "no_tokens",
+        completed_at: admin.firestore.FieldValue.serverTimestamp()});
+      return;
+    }
+    let success = 0;
+    let failure = 0;
+    for (let i = 0; i < tokenList.length; i += 500) {
+      const response = await (sendMulticast || ((message) => admin.messaging().sendEachForMulticast(message)))({
+        tokens: tokenList.slice(i, i + 500),
+        notification: {title: claimed.notification_title, body: claimed.notification_text,
+          ...(claimed.notification_image_url ? {imageUrl: claimed.notification_image_url} : {})},
+        data: {initialPageName: claimed.initial_page_name || "", parameterData: claimed.parameter_data || ""},
+      });
+      success += response.successCount;
+      failure += response.failureCount;
+      await ref.update({num_sent: success, num_failed: failure});
+    }
+    await ref.update({status: failure ? success ? "partial_failed" : "failed" : "succeeded",
+      num_sent: success, num_failed: failure, sent_at: admin.firestore.FieldValue.serverTimestamp()});
+  } catch (error) {
+    await ref.update({status: "failed", error: String(error), sent_at: admin.firestore.FieldValue.serverTimestamp()});
+    throw error;
+  }
+}
+
 exports.sendPushNotificationsTrigger = functions
   .runWith(kPushNotificationRuntimeOpts)
   .firestore.document(`${kPushNotificationsCollection}/{id}`)
@@ -4422,7 +4663,11 @@ exports.sendPushNotificationsTrigger = functions
         return;
       }
 
-      await sendPushNotifications(snapshot);
+      if (snapshot.data().admin_campaign_version === 2) {
+        await sendAdminCampaign(snapshot.ref);
+      } else {
+        await sendPushNotifications(snapshot);
+      }
     } catch (e) {
       console.log(`Error: ${e}`);
       await snapshot.ref.update({ status: "failed", error: `${e}` });
@@ -5032,6 +5277,35 @@ async function sendPushNotifications(snapshot) {
         .endBefore(getDocIdBound(batchIndex + 1, numBatches));
     }
     const userTokens = await userTokensQuery.get();
+    if (targetUserGroup === kPlayersUserGroup) {
+      // Joueurs eligibles seulement, role lu dans le profil ; un jeton
+      // partage avec un autre type de compte est exclu
+      // (push_target_groups.js).
+      const entries = await Promise.all(
+        userTokens.docs.map(async (tokenDoc) => {
+          const data = tokenDoc.data();
+          const audienceMatches =
+            targetAudience === "All" || data.device_type === targetAudience;
+          if (!audienceMatches || !data.fcm_token) return null;
+          let userData = null;
+          try {
+            const userSnap = await tokenDoc.ref.parent.parent.get();
+            userData = userSnap.exists ? userSnap.data() : null;
+          } catch (_) {
+            userData = null;
+          }
+          return {
+            token: data.fcm_token,
+            ref: tokenDoc.ref,
+            eligible: isPlayersGroupRecipient(userData),
+          };
+        }),
+      );
+      for (const {token, refs} of selectPlayersGroupTokens(entries)) {
+        tokens.add(token);
+        refs.forEach((ref) => rememberTokenRef(token, ref));
+      }
+    } else {
     // Filter by device audience + (optionally) by user role group.
     await Promise.all(
       userTokens.docs.map(async (tokenDoc) => {
@@ -5058,22 +5332,16 @@ async function sendPushNotifications(snapshot) {
           }
         }
 
-        const isAdmin = role === "admin";
-        const isProfessional = role === "commercant";
-        const roleMatches =
-          targetUserGroup === "Admins"
-            ? isAdmin
-            : targetUserGroup === "Professionals"
-              ? isProfessional
-              : targetUserGroup === "NormalUsers"
-                ? !isAdmin
-                : true;
+        // Groupes existants inchanges ; "Players" = role joueur seulement
+        // (bonus_reserve_announcement.js).
+        const roleMatches = matchesTargetUserGroup(targetUserGroup, role);
         if (roleMatches) {
           tokens.add(data.fcm_token);
           rememberTokenRef(data.fcm_token, tokenDoc.ref);
         }
       }),
     );
+    }
   }
 
   const tokensArr = Array.from(tokens);
@@ -5304,18 +5572,27 @@ exports.notifyPrizeWon = functions
       "L\u2019\u00E9quipe ProxiPlay",
     ].join("\n");
 
+    // A referral game prize has no shop: never say "chez votre enseigne".
+    const isReferralGamePrize = prizeData.prize_type === "referral_game";
     const playerEmailSubject = `Bravo ${winnerFirstName}, vous avez gagn\u00E9 !`;
     const playerEmailBody = [
       `Bonjour ${winnerFirstName},`,
-      `F\u00E9licitations, vous avez remport\u00E9 ${prizeName} offert par ${shopName}`,
-      prizeData.fulfillment_type === "platform" ? `Remise organis?e par ProxiPlay. Code : ${claimCode}` : `Votre code ? pr?senter au commer?ant / partenaire : ${claimCode}`,
+      isReferralGamePrize
+        ? `F\u00E9licitations, vous avez remport\u00E9 ${prizeName} au jeu du parrainage ProxiPlay.`
+        : `F\u00E9licitations, vous avez remport\u00E9 ${prizeName} offert par ${shopName}`,
+      prizeData.fulfillment_type === "platform" ? `Remise organisée par ProxiPlay. Code : ${claimCode}` : `Votre code à présenter au commerçant / partenaire : ${claimCode}`,
+      ...(isReferralGamePrize ? ["Votre lot vous attend dans \u00AB Mes lots \u00BB de l\u2019application."] : []),
       prizeData.fulfillment_type === "platform" ? "Contactez ProxiPlay pour recevoir votre lot." : `Retrouvez la boutique ici : ${shopLink}`,
       "Continuez \u00E0 jouer chaque jour pour multiplier vos chances !",
       "\u00C0 tr\u00E8s vite sur ProxiPlay",
     ].join("\n");
 
-    const playerPushTitle = "Vous avez gagn\u00E9 !";
-    const playerPushBody = `Vous avez gagn\u00E9 ${prizeName} chez ${shopName}\nCode : ${claimCode}`;
+    const playerPushTitle = isReferralGamePrize
+      ? "Vous avez gagn\u00E9 le jeu du parrainage !"
+      : "Vous avez gagn\u00E9 !";
+    const playerPushBody = isReferralGamePrize
+      ? `${prizeName}\nRetrouvez votre lot dans \u00AB Mes lots \u00BB. Code : ${claimCode}`
+      : `Vous avez gagn\u00E9 ${prizeName} chez ${shopName}\nCode : ${claimCode}`;
     const merchantPushTitle = "Nouveau gagnant";
     const merchantPushBody =
       `${winnerFullName} de (${winnerCity}) a gagné ${prizeName}\n` +
@@ -5522,11 +5799,15 @@ exports.notifyPrizeWon = functions
         updates.player_push_skip_reason = "missing_winner_ref";
       } else {
         try {
+          // Destination cliquable : "Mes lots" (le lot gagne y est visible).
+          const playerPushDestination = buildInternalDestination("gagnants");
           await queuePrizePushNotification({
             docId: `prize_${prizeId}_player_push`,
             title: playerPushTitle,
             body: playerPushBody,
             userRefPath: winnerRefPath,
+            initialPageName: playerPushDestination.initialPageName,
+            parameterData: playerPushDestination.parameterData,
           });
           updates.player_push_queued = true;
           updates.player_push_skipped = admin.firestore.FieldValue.delete();
@@ -5582,6 +5863,7 @@ exports._testHelpers = {
   acquireMerchantEmailSendRight,
   markMerchantEmailSent,
   markMerchantEmailFailed,
+  sendAdminCampaign,
 };
 
 /**
@@ -5606,6 +5888,10 @@ exports.processScheduledPushNotifications = functions
     await Promise.all(
       snap.docs.map(async (doc) => {
         try {
+          if (doc.data().admin_campaign_version === 2) {
+            await sendAdminCampaign(doc.ref);
+            return;
+          }
           await sendPushNotifications(doc);
           const data = doc.data();
           const repeatEvery = Number(data.repeat_every_minutes || 0);
@@ -5703,6 +5989,52 @@ exports.notifyFollowedGamesEndingSoon = functions
       console.error(
         `[followedGameEndingSoon] critical error=${e.message || e}`
       );
+      throw e;
+    }
+  });
+
+/**
+ * Relance des commercants sans jeu actif (paliers 7 et 21 jours), 11h Paris.
+ * La decision "aucun jeu actif" est dans merchant_relaunch.js : tout jeu non
+ * annule relie a l'enseigne et non termine bloque la relance, et une erreur
+ * de lecture n'envoie rien.
+ */
+exports.relaunchInactiveMerchants = functions
+  .runWith(kPushNotificationRuntimeOpts)
+  .pubsub.schedule("0 11 * * *")
+  .timeZone(kParisTimeZone)
+  .onRun(async () => {
+    const startTime = Date.now();
+    let mailer = null;
+    try {
+      const stats = await require("./merchant_relaunch").runMerchantRelaunch({
+        db: firestore,
+        admin,
+        logger: console,
+        toDocRef,
+        getTrimmedString,
+        pushCollection: kPushNotificationsCollection,
+        getOwnerContact: async (ownerRef) => {
+          const [tokensSnap, ownerDataRaw] = await Promise.all([
+            ownerRef.collection(kFcmTokensCollection).limit(1).get(),
+            getDocData(ownerRef),
+          ]);
+          const ownerData = ownerDataRaw || {};
+          return {
+            hasPushToken: !tokensSnap.empty,
+            email: await resolveUserEmail(ownerRef, ownerData),
+            firstName: buildUserNameParts(ownerData, "Bonjour").firstName,
+          };
+        },
+        sendEmail: (to, subject, body) => {
+          mailer = mailer || createSmtpMailer();
+          return sendEmailNotification(mailer, to, subject, body);
+        },
+      });
+      console.log(`[relaunchInactiveMerchants] done ${JSON.stringify(stats)} elapsed=${Date.now() - startTime}ms`);
+      return null;
+    } catch (e) {
+      console.error(`[relaunchInactiveMerchants] critical error=${e.message || e}`);
       throw e;
     }
   });
@@ -5850,6 +6182,9 @@ exports.relaunInactivePlayersByStatus = functions
 // Runs hourly to avoid load; processes completed games and enforces
 // "no main prize => no main-prize winner" consistency.
 exports.pickMainPrizeWinners = require("./main_prize_draw").pickMainPrizeWinners;
+// Draws each game within about a minute of its end; the nightly job above
+// remains the catch-up sweep.
+exports.pickEndedMainPrizeWinners = require("./main_prize_draw").pickEndedMainPrizeWinners;
 
 // One-way migration job:
 // progressively backfills `hasMainPrize` on existing games and cleans
@@ -5977,44 +6312,11 @@ function getCharForIndex(charIdx) {
     return String.fromCharCode("a".charCodeAt(0) + charIdx - 36);
   }
 }
+// Effacement des donnees Firestore d'un compte supprime : voir
+// deleted_user_cleanup.js (inventaire, donnees conservees comme preuve).
 exports.onUserDeleted = functions.auth.user().onDelete(async (user) => {
-  let firestore = admin.firestore();
-  let userRef = firestore.doc("users/" + user.uid);
-  // Both fields and all legacy encodings are supported. Filter with the
-  // canonical normalizer so a contradictory shop is never deleted as owned.
-  const ownerValues = [userRef, userRef.path, `/${userRef.path}`, user.uid];
-  const snapshots = await Promise.all(['owner', 'owner_id'].flatMap(field =>
-    ownerValues.map(value => firestore.collection('enseignes').where(field, '==', value).get())));
-  const {shopOwnerPath} = require('./merchant_ownership');
-  const ownedShops = [...new Map(snapshots.flatMap(s => s.docs).map(d => [d.id, d])).values()]
-    .filter(doc => shopOwnerPath(doc.data()) === userRef.path && doc.data().managed_by_admin !== true);
-  await require('./deleted_shop_games_cleanup').deleteGamesForDeletedShops(
-    firestore, ownedShops.map(doc => doc.ref));
-  for (const doc of ownedShops) {
-    for (const collection of ['enseigne_game', 'horaires', 'images']) {
-      const children = await doc.ref.collection(collection).get();
-      for (const child of children.docs) await child.ref.delete();
-    }
-  }
-  await firestore.collection("users").doc(user.uid).delete();
-  for (const doc of ownedShops) {
-    console.log(`Deleting document ${doc.id} from collection enseignes`);
-    await doc.ref.delete();
-  }
-  await firestore
-    .collection("games")
-    .where("create_by", "==", userRef)
-    .get()
-    .then(async (querySnapshot) => {
-      for (var doc of querySnapshot.docs) {
-        // create_by is provenance, never ownership. Preserve all games attached
-        // to an enseigne, including those created on behalf of it by an admin.
-        if (!doc.data().enseigne_id && !doc.data().enseigne_ref &&
-            require('./merchant_ownership').userPath(doc.data().owner_id) === userRef.path) {
-          await doc.ref.delete();
-        }
-      }
-    });
+  await require("./deleted_user_cleanup").cleanupDeletedUserData(
+    admin.firestore(), user.uid);
 });
 
 try {
@@ -6022,6 +6324,23 @@ try {
 } catch (error) {
   throw error;
 }
+
+// Referral bonus congratulation e-mail (see referral_bonus_email.js).
+exports.notifyReferralBonusEmail = functions.firestore
+  .document("reward_events/{eventId}")
+  .onCreate(async (_snapshot, context) => {
+    let mailer;
+    return require("./referral_bonus_email").processReferralBonusEmail(
+      firestore,
+      context.params.eventId,
+      {
+        send: (to, subject, text) => {
+          mailer = mailer || createSmtpMailer();
+          return sendEmailNotification(mailer, to, subject, text);
+        },
+      },
+    );
+  });
 
 try {
   const {
@@ -6271,6 +6590,18 @@ exports.adminRepairMissingMyLotsLink = functions
  * NOTE: Requires deployment. Toutes les 15 minutes (precision suffisante
  * pour des dates de debut au jour pres).
  */
+// One active referral game at a time, whoever writes the game (Admin API,
+// console, autoManageReferralGames): see referral_game_lock.js.
+exports.enforceSingleActiveReferralGame = functions
+  .region(kFunctionsRegion)
+  .runWith({timeoutSeconds: 60, memory: "256MB"})
+  .firestore.document("referral_games/{gameId}")
+  .onWrite((change, context) =>
+    require("./referral_game_lock").enforceSingleActiveReferralGame(
+      context.params.gameId,
+      change.before.exists ? (change.before.data() || {}).status || null : null,
+    ));
+
 exports.autoManageReferralGames = functions
   .region(kFunctionsRegion)
   .runWith({timeoutSeconds: 120, memory: "256MB"})

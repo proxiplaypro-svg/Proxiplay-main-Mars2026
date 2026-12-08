@@ -337,4 +337,58 @@ void main() {
       );
     });
   });
+
+  group('resolveInitialSignupRole', () {
+    // Bug: a new merchant opening the app only ever saw the login form,
+    // with no way to land directly on the "Professionnel" signup tab -
+    // the entry point ("Créer un compte" on the login screen)
+    // routes to InscriptionPage with ?role=commercant, resolved here.
+    test('1. role=commercant pre-selects the merchant tab for a logged-out '
+        'visitor', () {
+      expect(resolveInitialSignupRole('commercant'), Roles.commercant);
+    });
+
+    test('5. no regression: an absent role param keeps the player default',
+        () {
+      expect(resolveInitialSignupRole(null), isNull);
+    });
+
+    test('5. no regression: role=joueur (player entry point) keeps the '
+        'player default', () {
+      expect(resolveInitialSignupRole('joueur'), isNull);
+    });
+
+    test('an unrecognized role value falls back to the player default '
+        'instead of crashing', () {
+      expect(resolveInitialSignupRole('not-a-role'), isNull);
+    });
+  });
+
+  group('player referral link /i is public', () {
+    String? guard(String path, {bool loggedIn = false, bool deepLink = false}) =>
+        resolveProtectedRouteGuardRedirectPath(
+          hasResolvedAuthState: true,
+          loggedIn: loggedIn,
+          requireAuth: false,
+          requireAdmin: false,
+          requireMerchant: false,
+          hasUserDocument: false,
+          role: null,
+          hasMerchantConflict: false,
+          isDeepLinkRoute: deepLink,
+          currentPath: path,
+        );
+
+    test('a signed-out visitor reaches /i (it then opens the signup)', () {
+      expect(guard('/i'), isNull);
+    });
+
+    test('other routes, game links and signed-in users are unchanged', () {
+      expect(guard('/homeJoueurPage'), '/loginPage');
+      expect(guard('/i/extra'), '/loginPage', reason: 'exact path only');
+      expect(guard('/j/game1', deepLink: true), isNull);
+      expect(guard('/inscriptionPage'), isNull);
+      expect(guard('/i', loggedIn: true), isNull);
+    });
+  });
 }
