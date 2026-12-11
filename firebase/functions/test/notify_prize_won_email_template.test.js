@@ -37,6 +37,13 @@ const validPlatformConfig = {
   body: "Bonjour {{prenom}},\nProxiPlay vous remet {{lot}}.\nCode : {{code}}\nNous vous contactons.",
   enabled: true,
 };
+const gameEmail = {
+  winner_email: {
+    subject: "{{prenom}}, le jeu de {{enseigne}}",
+    body: "Texte du jeu pour {{prenom}}.\nCode : {{code}}",
+    enabled: true,
+  },
+};
 const platformPrize = {fulfillment_type: "platform"};
 const referralPrize = {prize_type: "referral_game", fulfillment_type: "platform",
   game_id: null, enseigne_id: null, owner_id: null, enseigne_name: null};
@@ -57,11 +64,23 @@ const fallbackScenarios = [
     configs: {[platformPath]: {...validPlatformConfig, body: "Bonjour"}}, prize: platformPrize},
   {name: "lot du jeu du parrainage, deux modeles actifs",
     configs: {[merchantPath]: validConfig, [platformPath]: validPlatformConfig}, prize: referralPrize},
+  {name: "email du jeu sans {{code}}, aucun modele",
+    game: {winner_email: {...gameEmail.winner_email, body: "Bonjour {{prenom}}"}}},
+  {name: "email du jeu desactive, aucun modele",
+    game: {winner_email: {...gameEmail.winner_email, enabled: false}}},
+  {name: "email du jeu de type invalide, aucun modele", game: {winner_email: "Code : {{code}}"}},
+  {name: "lot ProxiPlay, email du jeu vide", game: {winner_email: {}}, prize: platformPrize},
 ];
 const customScenarios = [
   {name: "lot commercant, modele commercant", configs: {[merchantPath]: validConfig, [platformPath]: validPlatformConfig}},
   {name: "lot ProxiPlay, modele ProxiPlay", configs: {[merchantPath]: validConfig, [platformPath]: validPlatformConfig},
     prize: platformPrize},
+  {name: "lot commercant, email du jeu et modeles", game: gameEmail,
+    configs: {[merchantPath]: validConfig, [platformPath]: validPlatformConfig}},
+  {name: "lot ProxiPlay, email du jeu et modeles", game: gameEmail,
+    configs: {[merchantPath]: validConfig, [platformPath]: validPlatformConfig}, prize: platformPrize},
+  {name: "email du jeu invalide, modele commercant", game: {winner_email: {...gameEmail.winner_email, body: "Sans code"}},
+    configs: {[merchantPath]: validConfig}},
 ];
 
 function capture(indexPath, scenarios) {
@@ -139,4 +158,25 @@ test("lot ProxiPlay : modele ProxiPlay utilise, le reste inchange", () => {
   assert.equal(player.text, "Bonjour Alice,\nProxiPlay vous remet Un croissant.\nCode : ABC123\nNous vous contactons.");
   assert.equal(player.html, null);
   assertOnlyPlayerEmailChanged(before, after);
+});
+
+const gameEmailText = "Texte du jeu pour Alice.\nCode : ABC123";
+
+for (const [offset, label] of [[2, "lot commercant"], [3, "lot ProxiPlay"]]) {
+  test(`${label} : l'email du jeu passe avant le modele, le reste inchange`, () => {
+    const before = original[fallbackScenarios.length + offset];
+    const after = modified[fallbackScenarios.length + offset];
+    const player = after.emails.find((mail) => mail.to === "alice@example.com");
+    assert.equal(player.subject, "Alice, le jeu de Boulangerie Test");
+    assert.equal(player.text, gameEmailText);
+    assert.equal(player.html, null);
+    assertOnlyPlayerEmailChanged(before, after);
+  });
+}
+
+test("email du jeu invalide : le modele commercant est utilise", () => {
+  const after = modified[fallbackScenarios.length + 4];
+  const player = after.emails.find((mail) => mail.to === "alice@example.com");
+  assert.equal(player.subject, "Alice, votre lot Un croissant");
+  assertOnlyPlayerEmailChanged(original[fallbackScenarios.length + 4], after);
 });

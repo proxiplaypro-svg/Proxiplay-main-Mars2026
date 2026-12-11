@@ -10,6 +10,11 @@
 // Les lots du jeu du parrainage (prize_type "referral_game") gardent leur
 // texte code en dur.
 //
+// Un jeu peut aussi avoir son propre email (champ "winner_email" du jeu,
+// meme forme {subject, body, enabled}), saisi dans le formulaire du jeu de
+// l'Admin. Ordre : email du jeu, sinon modele du type de lot, sinon texte
+// code en dur.
+//
 // Texte brut uniquement (aucun HTML envoye), sauts de ligne conserves.
 // Repli obligatoire : document absent, illisible, desactive ou invalide =>
 // renderPrizeWinnerEmail() renvoie null et le handler envoie EXACTEMENT son
@@ -157,6 +162,15 @@ function prizeWinnerEmailTemplateKind(prizeData = {}) {
   return prizeData.fulfillment_type === "platform" ? "platform" : "merchant";
 }
 
+// Email propre au jeu (champ du document jeu, deja lu par le handler : aucune
+// lecture en plus). null si le jeu n'en a pas.
+const kGameWinnerEmailField = "winner_email";
+function gameWinnerEmailConfig(gameData) {
+  if (!gameData || typeof gameData !== "object") return null;
+  const config = gameData[kGameWinnerEmailField];
+  return config && typeof config === "object" ? config : null;
+}
+
 // Une lecture Firestore ; null si absent, illisible ou type inconnu (repli).
 async function loadPrizeWinnerEmailConfig(firestore, kind) {
   const path = kPrizeWinnerEmailConfigPaths[kind];
@@ -227,6 +241,8 @@ module.exports = {
   isUsablePrizeWinnerEmailConfig,
   renderPrizeWinnerEmail,
   prizeWinnerEmailTemplateKind,
+  kGameWinnerEmailField,
+  gameWinnerEmailConfig,
   loadPrizeWinnerEmailConfig,
   createAdminSendPrizeWinnerEmailTestHandler,
 };

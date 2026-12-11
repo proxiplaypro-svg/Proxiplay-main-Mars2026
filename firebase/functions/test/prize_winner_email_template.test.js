@@ -243,3 +243,13 @@ test("test admin : envoye a l'email du compte appelant, donnees fictives", async
     body: `Code : TEST-1234 pour ${kPrizeWinnerEmailSampleValues.lot}`,
   }]);
 });
+
+test("email propre au jeu : lu dans le champ winner_email du jeu", () => {
+  const {gameWinnerEmailConfig, kGameWinnerEmailField} = require("../prize_winner_email_template");
+  assert.equal(kGameWinnerEmailField, "winner_email");
+  const own = {subject: "S {{code}}", body: "Code {{code}}", enabled: true};
+  assert.deepEqual(gameWinnerEmailConfig({winner_email: own}), own);
+  for (const game of [null, undefined, {}, {winner_email: null}, {winner_email: "texte"}, {winner_email: 3}]) {
+    assert.equal(gameWinnerEmailConfig(game), null);
+  }
+});

@@ -14,6 +14,7 @@ const {shopOwnerRef,ownsPrize}=require('./merchant_ownership');
 const {shouldNotifyMerchantForPrize,merchantNotificationSkipReason}=require('./prize_merchant_notification_policy');
 const {
   prizeWinnerEmailTemplateKind,
+  gameWinnerEmailConfig,
   loadPrizeWinnerEmailConfig,
   renderPrizeWinnerEmail,
   createAdminSendPrizeWinnerEmailTestHandler,
@@ -5591,23 +5592,35 @@ exports.notifyPrizeWon = functions
       "Continuez \u00E0 jouer chaque jour pour multiplier vos chances !",
       "\u00C0 tr\u00E8s vite sur ProxiPlay",
     ].join("\n");
-    // Modele de l'Admin selon « Qui remet le lot » : lot remis par ProxiPlay
-    // ou par le commercant (voir prize_winner_email_template.js). Jeu du
-    // parrainage : pas de modele. Absent, illisible, desactive ou invalide :
-    // texte ci-dessus.
+    // Email propre au jeu (formulaire du jeu dans l'Admin), sinon modele de
+    // l'Admin selon « Qui remet le lot » : lot remis par ProxiPlay ou par le
+    // commercant (voir prize_winner_email_template.js). Jeu du parrainage :
+    // ni l'un ni l'autre. Absent, illisible, desactive ou invalide : texte
+    // ci-dessus.
     const playerEmailTemplateKind = prizeWinnerEmailTemplateKind(prizeData);
-    const customPlayerEmail =
+    const playerEmailValues = {
+      prenom: winnerFirstName,
+      lot: prizeName,
+      enseigne: shopName,
+      code: claimCode,
+      lien_boutique: shopLink,
+      ville: winnerCity,
+    };
+    const gamePlayerEmail =
       !playerEmailDone && playerEmailTemplateKind ?
-        renderPrizeWinnerEmail(await loadPrizeWinnerEmailConfig(firestore, playerEmailTemplateKind), {
-          prenom: winnerFirstName,
-          lot: prizeName,
-          enseigne: shopName,
-          code: claimCode,
-          lien_boutique: shopLink,
-          ville: winnerCity,
-        }) :
+        renderPrizeWinnerEmail(gameWinnerEmailConfig(gameData), playerEmailValues) :
         null;
-    if (customPlayerEmail) {
+    const customPlayerEmail =
+      gamePlayerEmail ||
+      (!playerEmailDone && playerEmailTemplateKind ?
+        renderPrizeWinnerEmail(
+          await loadPrizeWinnerEmailConfig(firestore, playerEmailTemplateKind),
+          playerEmailValues,
+        ) :
+        null);
+    if (gamePlayerEmail) {
+      console.log(`[notifyPrizeWon] prize=${prizeId} player_email_template=game`);
+    } else if (customPlayerEmail) {
       console.log(`[notifyPrizeWon] prize=${prizeId} player_email_template=admin_${playerEmailTemplateKind}`);
     }
     const playerEmailSubject = customPlayerEmail ?

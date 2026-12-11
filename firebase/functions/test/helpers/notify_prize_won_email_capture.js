@@ -47,8 +47,9 @@ async function reset() {
 }
 
 // configs : {"app_config/...": document} ; config : raccourci pour le
-// modele commercant (app_config/prize_winner_email).
-async function runScenario({config, configs = {}, prize = {}}) {
+// modele commercant (app_config/prize_winner_email). game : champs ajoutes
+// au document jeu (ex. winner_email).
+async function runScenario({config, configs = {}, prize = {}, game = {}}) {
   await reset();
   const documents = {...configs};
   if (config !== undefined) documents["app_config/prize_winner_email"] = config;
@@ -63,7 +64,7 @@ async function runScenario({config, configs = {}, prize = {}}) {
   await winnerRef.set({first_name: "Alice", last_name: "Martin", city: "Paris", email: "alice@example.com"});
   await ownerRef.set({first_name: "Marc", email: "marc@example.com"});
   await enseigneRef.set({name: "Boulangerie Test", owner_id: ownerRef, site_web_url: "https://boulangerie.test"});
-  await gameRef.set({name: "Jeu test", owner_id: ownerRef, enseigne_id: enseigneRef});
+  await gameRef.set({name: "Jeu test", owner_id: ownerRef, enseigne_id: enseigneRef, ...game});
   await prizeRef.set({
     name: "Un croissant",
     winner_id: winnerRef,
