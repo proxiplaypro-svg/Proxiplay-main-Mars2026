@@ -724,6 +724,15 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
+    // Modele de l'email au joueur gagnant (notifyPrizeWon) : lu par la
+    // Function (SDK admin), enregistre par la route /api/admin/prize-winner-email
+    // de l'Admin web (SDK admin, validation serveur). Lecture admin ; aucune
+    // ecriture client, meme admin, pour que la validation reste obligatoire.
+    match /app_config/prize_winner_email {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
     // Systeme publicitaire ProxiPlay (vendu en direct, pas AdMob). Deux
     // documents singleton -- un par emplacement -- plutot qu'une collection
     // avec requetes/index : un seul encart actif par emplacement a la fois

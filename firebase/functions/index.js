@@ -12,6 +12,12 @@ exports.notifyPartnerPrize = require('./partner_prize_delivery').notifyPartnerPr
 exports.deliverPartnerPrizeDigests = require('./partner_prize_delivery').deliverPartnerPrizeDigests;
 const {shopOwnerRef,ownsPrize}=require('./merchant_ownership');
 const {shouldNotifyMerchantForPrize,merchantNotificationSkipReason}=require('./prize_merchant_notification_policy');
+const {
+  isPrizeWinnerEmailTemplateEligible,
+  loadPrizeWinnerEmailConfig,
+  renderPrizeWinnerEmail,
+  createAdminSendPrizeWinnerEmailTestHandler,
+} = require("./prize_winner_email_template");
 exports.getMerchantPrizes=require('./merchant_prizes').getMerchantPrizes;
 exports.searchMerchantPrizeCodes=require('./merchant_prizes').searchMerchantPrizeCodes;
 exports.syncPrizeSearchCode=require('./merchant_prizes').syncPrizeSearchCode;
@@ -5573,8 +5579,8 @@ exports.notifyPrizeWon = functions
 
     // A referral game prize has no shop: never say "chez votre enseigne".
     const isReferralGamePrize = prizeData.prize_type === "referral_game";
-    const playerEmailSubject = `Bravo ${winnerFirstName}, vous avez gagn\u00E9 !`;
-    const playerEmailBody = [
+    const defaultPlayerEmailSubject = `Bravo ${winnerFirstName}, vous avez gagn\u00E9 !`;
+    const defaultPlayerEmailBody = [
       `Bonjour ${winnerFirstName},`,
       isReferralGamePrize
         ? `F\u00E9licitations, vous avez remport\u00E9 ${prizeName} au jeu du parrainage ProxiPlay.`
@@ -5585,6 +5591,28 @@ exports.notifyPrizeWon = functions
       "Continuez \u00E0 jouer chaque jour pour multiplier vos chances !",
       "\u00C0 tr\u00E8s vite sur ProxiPlay",
     ].join("\n");
+    // Modele de l'Admin (app_config/prize_winner_email), lots standard
+    // seulement. Absent, illisible, desactive ou invalide : texte ci-dessus.
+    const customPlayerEmail =
+      !playerEmailDone && isPrizeWinnerEmailTemplateEligible(prizeData) ?
+        renderPrizeWinnerEmail(await loadPrizeWinnerEmailConfig(firestore), {
+          prenom: winnerFirstName,
+          lot: prizeName,
+          enseigne: shopName,
+          code: claimCode,
+          lien_boutique: shopLink,
+          ville: winnerCity,
+        }) :
+        null;
+    if (customPlayerEmail) {
+      console.log(`[notifyPrizeWon] prize=${prizeId} player_email_template=admin`);
+    }
+    const playerEmailSubject = customPlayerEmail ?
+      customPlayerEmail.subject :
+      defaultPlayerEmailSubject;
+    const playerEmailBody = customPlayerEmail ?
+      customPlayerEmail.body :
+      defaultPlayerEmailBody;
 
     const playerPushTitle = isReferralGamePrize
       ? "Vous avez gagn\u00E9 le jeu du parrainage !"
@@ -5857,6 +5885,19 @@ exports.notifyPrizeWon = functions
     }
     return null;
   });
+
+// Admin web, page « Email gagnant » : « M'envoyer un test ». Meme mailer et
+// meme rendu que notifyPrizeWon, donnees fictives, destinataire = email du
+// compte admin appelant. Voir prize_winner_email_template.js.
+exports.adminSendPrizeWinnerEmailTest = functions
+  .region("us-central1")
+  .https.onCall(createAdminSendPrizeWinnerEmailTestHandler({
+    HttpsError: functions.https.HttpsError,
+    isTrustedAdmin: require("./admin_identity").isTrustedAdmin,
+    getCallerData: (uid) => getDocData(firestore.collection("users").doc(uid)),
+    sendEmail: (to, subject, body) =>
+      sendEmailNotification(createSmtpMailer(), to, subject, body),
+  }));
 
 exports._testHelpers = {
   acquireMerchantEmailSendRight,
