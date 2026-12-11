@@ -1,8 +1,14 @@
 "use strict";
 
 // Email au joueur gagnant d'un lot (notifyPrizeWon) : objet et corps
-// modifiables depuis l'Admin web, dans app_config/prize_winner_email
-// {subject, body, enabled, updated_at, updated_by}.
+// modifiables depuis l'Admin web. Deux modeles, selon « Qui remet le lot »
+// (fulfillment_type du lot, herite du jeu) :
+//   - "merchant" : lot remis par le commercant ou un partenaire, ou non
+//     renseigne (anciens jeux) => app_config/prize_winner_email
+//   - "platform" : lot remis par ProxiPlay => app_config/prize_winner_email_platform
+// Chaque document : {subject, body, enabled, updated_at, updated_by}.
+// Les lots du jeu du parrainage (prize_type "referral_game") gardent leur
+// texte code en dur.
 //
 // Texte brut uniquement (aucun HTML envoye), sauts de ligne conserves.
 // Repli obligatoire : document absent, illisible, desactive ou invalide =>
@@ -10,15 +16,14 @@
 // texte code en dur (inchange). Un placeholder inconnu restant dans un vieux
 // modele est remplace par une chaine vide, jamais affiche au joueur.
 //
-// Seuls les lots standard (enseigne, code a presenter) utilisent le modele :
-// les lots du jeu du parrainage (prize_type "referral_game") et les lots
-// remis par ProxiPlay (fulfillment_type "platform") gardent leurs textes
-// specifiques, qui n'ont ni enseigne ni boutique.
-//
 // Miroir cote Admin : lib/admin/prizeWinnerEmail.ts (depot proxiplay-admin),
 // verifie par un test croise. Toute regle changee ici doit l'etre la-bas.
 
-const kPrizeWinnerEmailConfigPath = "app_config/prize_winner_email";
+const kPrizeWinnerEmailKinds = Object.freeze(["merchant", "platform"]);
+const kPrizeWinnerEmailConfigPaths = Object.freeze({
+  merchant: "app_config/prize_winner_email",
+  platform: "app_config/prize_winner_email_platform",
+});
 const kPrizeWinnerEmailSubjectMax = 200;
 const kPrizeWinnerEmailBodyMax = 5000;
 const kPrizeWinnerEmailPlaceholders = Object.freeze([
@@ -31,8 +36,8 @@ const kPrizeWinnerEmailPlaceholders = Object.freeze([
 ]);
 const kPrizeWinnerEmailRequiredPlaceholder = "code";
 
-// Texte actuel du lot standard, ecrit en modele : bouton « Restaurer le texte
-// par defaut » de l'Admin. Rendu avec les variables du handler, il donne
+// Textes actuels, ecrits en modeles : bouton « Restaurer le texte par
+// defaut » de l'Admin. Rendus avec les variables du handler, ils donnent
 // octet pour octet le texte code en dur (verifie par les tests).
 const kDefaultPrizeWinnerEmailSubject = "Bravo {{prenom}}, vous avez gagné !";
 const kDefaultPrizeWinnerEmailBody = [
@@ -43,6 +48,18 @@ const kDefaultPrizeWinnerEmailBody = [
   "Continuez à jouer chaque jour pour multiplier vos chances !",
   "À très vite sur ProxiPlay",
 ].join("\n");
+const kDefaultPlatformPrizeWinnerEmailBody = [
+  "Bonjour {{prenom}},",
+  "Félicitations, vous avez remporté {{lot}} offert par {{enseigne}}",
+  "Remise organisée par ProxiPlay. Code : {{code}}",
+  "Contactez ProxiPlay pour recevoir votre lot.",
+  "Continuez à jouer chaque jour pour multiplier vos chances !",
+  "À très vite sur ProxiPlay",
+].join("\n");
+const kDefaultPrizeWinnerEmails = Object.freeze({
+  merchant: Object.freeze({subject: kDefaultPrizeWinnerEmailSubject, body: kDefaultPrizeWinnerEmailBody}),
+  platform: Object.freeze({subject: kDefaultPrizeWinnerEmailSubject, body: kDefaultPlatformPrizeWinnerEmailBody}),
+});
 
 function placeholderPattern() {
   return /\{\{\s*([^{}]*?)\s*\}\}/g;
@@ -132,15 +149,20 @@ function renderPrizeWinnerEmail(config, values = {}) {
   }
 }
 
-function isPrizeWinnerEmailTemplateEligible(prizeData = {}) {
-  return prizeData.prize_type !== "referral_game" &&
-    prizeData.fulfillment_type !== "platform";
+// Modele a utiliser pour ce lot : "platform" (remis par ProxiPlay),
+// "merchant" (commercant, partenaire ou non renseigne), ou null pour un lot
+// du jeu du parrainage (texte code en dur, pas de modele).
+function prizeWinnerEmailTemplateKind(prizeData = {}) {
+  if (prizeData.prize_type === "referral_game") return null;
+  return prizeData.fulfillment_type === "platform" ? "platform" : "merchant";
 }
 
-// Une lecture Firestore ; null si absent ou illisible (repli).
-async function loadPrizeWinnerEmailConfig(firestore) {
+// Une lecture Firestore ; null si absent, illisible ou type inconnu (repli).
+async function loadPrizeWinnerEmailConfig(firestore, kind) {
+  const path = kPrizeWinnerEmailConfigPaths[kind];
+  if (!path) return null;
   try {
-    const snapshot = await firestore.doc(kPrizeWinnerEmailConfigPath).get();
+    const snapshot = await firestore.doc(path).get();
     return snapshot.exists ? snapshot.data() || null : null;
   } catch (error) {
     console.warn("[prizeWinnerEmail] config unreadable, default text used", error && error.message);
@@ -191,17 +213,20 @@ function createAdminSendPrizeWinnerEmailTestHandler({HttpsError, isTrustedAdmin,
 }
 
 module.exports = {
-  kPrizeWinnerEmailConfigPath,
+  kPrizeWinnerEmailKinds,
+  kPrizeWinnerEmailConfigPaths,
   kPrizeWinnerEmailSubjectMax,
   kPrizeWinnerEmailBodyMax,
   kPrizeWinnerEmailPlaceholders,
   kDefaultPrizeWinnerEmailSubject,
   kDefaultPrizeWinnerEmailBody,
+  kDefaultPlatformPrizeWinnerEmailBody,
+  kDefaultPrizeWinnerEmails,
   kPrizeWinnerEmailSampleValues,
   validatePrizeWinnerEmailTemplate,
   isUsablePrizeWinnerEmailConfig,
   renderPrizeWinnerEmail,
-  isPrizeWinnerEmailTemplateEligible,
+  prizeWinnerEmailTemplateKind,
   loadPrizeWinnerEmailConfig,
   createAdminSendPrizeWinnerEmailTestHandler,
 };

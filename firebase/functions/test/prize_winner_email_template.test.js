@@ -11,9 +11,10 @@ const {
   kDefaultPrizeWinnerEmailSubject,
   kDefaultPrizeWinnerEmailBody,
   kPrizeWinnerEmailSampleValues,
+  kDefaultPrizeWinnerEmails,
   validatePrizeWinnerEmailTemplate,
   renderPrizeWinnerEmail,
-  isPrizeWinnerEmailTemplateEligible,
+  prizeWinnerEmailTemplateKind,
   loadPrizeWinnerEmailConfig,
   createAdminSendPrizeWinnerEmailTestHandler,
 } = require("../prize_winner_email_template");
@@ -36,6 +37,22 @@ function hardCodedStandardEmail(v) {
       `Félicitations, vous avez remporté ${v.lot} offert par ${v.enseigne}`,
       `Votre code à présenter au commerçant / partenaire : ${v.code}`,
       `Retrouvez la boutique ici : ${v.lien_boutique}`,
+      "Continuez à jouer chaque jour pour multiplier vos chances !",
+      "À très vite sur ProxiPlay",
+    ].join("\n"),
+  };
+}
+
+// Texte code en dur d'un lot remis par ProxiPlay (fulfillment_type
+// "platform", hors jeu du parrainage), recopie a la main du handler.
+function hardCodedPlatformEmail(v) {
+  return {
+    subject: `Bravo ${v.prenom}, vous avez gagné !`,
+    body: [
+      `Bonjour ${v.prenom},`,
+      `Félicitations, vous avez remporté ${v.lot} offert par ${v.enseigne}`,
+      `Remise organisée par ProxiPlay. Code : ${v.code}`,
+      "Contactez ProxiPlay pour recevoir votre lot.",
       "Continuez à jouer chaque jour pour multiplier vos chances !",
       "À très vite sur ProxiPlay",
     ].join("\n"),
@@ -86,13 +103,16 @@ test("document absent ou illisible : repli (null)", async () => {
   assert.equal(renderPrizeWinnerEmail(null, values), null);
   assert.equal(renderPrizeWinnerEmail(undefined, values), null);
   const missing = {doc: () => ({get: async () => ({exists: false})})};
-  assert.equal(await loadPrizeWinnerEmailConfig(missing), null);
+  assert.equal(await loadPrizeWinnerEmailConfig(missing, "merchant"), null);
   const failing = {doc: () => ({get: async () => {
     throw new Error("PERMISSION_DENIED");
   }})};
-  assert.equal(await loadPrizeWinnerEmailConfig(failing), null);
+  assert.equal(await loadPrizeWinnerEmailConfig(failing, "platform"), null);
   const present = {doc: (path) => ({get: async () => ({exists: true, data: () => ({path})})})};
-  assert.deepEqual(await loadPrizeWinnerEmailConfig(present), {path: "app_config/prize_winner_email"});
+  assert.deepEqual(await loadPrizeWinnerEmailConfig(present, "merchant"), {path: "app_config/prize_winner_email"});
+  assert.deepEqual(await loadPrizeWinnerEmailConfig(present, "platform"), {path: "app_config/prize_winner_email_platform"});
+  assert.equal(await loadPrizeWinnerEmailConfig(present, "autre"), null);
+  assert.equal(await loadPrizeWinnerEmailConfig(present), null);
 });
 
 test("document invalide ou desactive : repli (null)", () => {
@@ -143,6 +163,18 @@ test("texte par defaut : identique octet pour octet au texte code en dur", () =>
   }), []);
 });
 
+test("texte par defaut ProxiPlay : identique octet pour octet au texte code en dur", () => {
+  for (const sample of [values, {...values, enseigne: "votre enseigne", lien_boutique: "Lien indisponible"}]) {
+    const rendered = renderPrizeWinnerEmail({...kDefaultPrizeWinnerEmails.platform, enabled: true}, sample);
+    const expected = hardCodedPlatformEmail(sample);
+    assert.equal(Buffer.compare(Buffer.from(rendered.subject), Buffer.from(expected.subject)), 0);
+    assert.equal(Buffer.compare(Buffer.from(rendered.body), Buffer.from(expected.body)), 0);
+  }
+  assert.deepEqual(validatePrizeWinnerEmailTemplate(kDefaultPrizeWinnerEmails.platform), []);
+  assert.deepEqual(kDefaultPrizeWinnerEmails.merchant,
+    {subject: kDefaultPrizeWinnerEmailSubject, body: kDefaultPrizeWinnerEmailBody});
+});
+
 test("validation : obligatoires, longueurs, {{code}}, accolades", () => {
   assert.ok(validatePrizeWinnerEmailTemplate({subject: "", body: ""}).length >= 2);
   assert.match(validatePrizeWinnerEmailTemplate({subject: "Bravo", body: "Pas de code"}).join(), /\{\{code\}\}/);
@@ -154,11 +186,14 @@ test("validation : obligatoires, longueurs, {{code}}, accolades", () => {
   assert.deepEqual(validatePrizeWinnerEmailTemplate({subject: " Bravo ", body: "\r\n{{ code }}\r\n"}), []);
 });
 
-test("lots concernes : standard seulement", () => {
-  assert.equal(isPrizeWinnerEmailTemplateEligible({}), true);
-  assert.equal(isPrizeWinnerEmailTemplateEligible({prize_type: "animation"}), true);
-  assert.equal(isPrizeWinnerEmailTemplateEligible({prize_type: "referral_game"}), false);
-  assert.equal(isPrizeWinnerEmailTemplateEligible({fulfillment_type: "platform"}), false);
+test("modele selon qui remet le lot", () => {
+  assert.equal(prizeWinnerEmailTemplateKind({}), "merchant");
+  assert.equal(prizeWinnerEmailTemplateKind({fulfillment_type: "merchant"}), "merchant");
+  assert.equal(prizeWinnerEmailTemplateKind({fulfillment_type: "partner"}), "merchant");
+  assert.equal(prizeWinnerEmailTemplateKind({prize_type: "animation"}), "merchant");
+  assert.equal(prizeWinnerEmailTemplateKind({fulfillment_type: "platform"}), "platform");
+  assert.equal(prizeWinnerEmailTemplateKind({prize_type: "animation", fulfillment_type: "platform"}), "platform");
+  assert.equal(prizeWinnerEmailTemplateKind({prize_type: "referral_game", fulfillment_type: "platform"}), null);
 });
 
 class FakeHttpsError extends Error {

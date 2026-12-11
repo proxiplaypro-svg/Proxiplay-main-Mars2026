@@ -13,7 +13,7 @@ exports.deliverPartnerPrizeDigests = require('./partner_prize_delivery').deliver
 const {shopOwnerRef,ownsPrize}=require('./merchant_ownership');
 const {shouldNotifyMerchantForPrize,merchantNotificationSkipReason}=require('./prize_merchant_notification_policy');
 const {
-  isPrizeWinnerEmailTemplateEligible,
+  prizeWinnerEmailTemplateKind,
   loadPrizeWinnerEmailConfig,
   renderPrizeWinnerEmail,
   createAdminSendPrizeWinnerEmailTestHandler,
@@ -5591,11 +5591,14 @@ exports.notifyPrizeWon = functions
       "Continuez \u00E0 jouer chaque jour pour multiplier vos chances !",
       "\u00C0 tr\u00E8s vite sur ProxiPlay",
     ].join("\n");
-    // Modele de l'Admin (app_config/prize_winner_email), lots standard
-    // seulement. Absent, illisible, desactive ou invalide : texte ci-dessus.
+    // Modele de l'Admin selon « Qui remet le lot » : lot remis par ProxiPlay
+    // ou par le commercant (voir prize_winner_email_template.js). Jeu du
+    // parrainage : pas de modele. Absent, illisible, desactive ou invalide :
+    // texte ci-dessus.
+    const playerEmailTemplateKind = prizeWinnerEmailTemplateKind(prizeData);
     const customPlayerEmail =
-      !playerEmailDone && isPrizeWinnerEmailTemplateEligible(prizeData) ?
-        renderPrizeWinnerEmail(await loadPrizeWinnerEmailConfig(firestore), {
+      !playerEmailDone && playerEmailTemplateKind ?
+        renderPrizeWinnerEmail(await loadPrizeWinnerEmailConfig(firestore, playerEmailTemplateKind), {
           prenom: winnerFirstName,
           lot: prizeName,
           enseigne: shopName,
@@ -5605,7 +5608,7 @@ exports.notifyPrizeWon = functions
         }) :
         null;
     if (customPlayerEmail) {
-      console.log(`[notifyPrizeWon] prize=${prizeId} player_email_template=admin`);
+      console.log(`[notifyPrizeWon] prize=${prizeId} player_email_template=admin_${playerEmailTemplateKind}`);
     }
     const playerEmailSubject = customPlayerEmail ?
       customPlayerEmail.subject :

@@ -46,10 +46,14 @@ async function reset() {
   sentEmails = [];
 }
 
-async function runScenario({config, prize = {}}) {
+// configs : {"app_config/...": document} ; config : raccourci pour le
+// modele commercant (app_config/prize_winner_email).
+async function runScenario({config, configs = {}, prize = {}}) {
   await reset();
-  if (config !== undefined) {
-    await firestore.doc("app_config/prize_winner_email").set(config);
+  const documents = {...configs};
+  if (config !== undefined) documents["app_config/prize_winner_email"] = config;
+  for (const [docPath, data] of Object.entries(documents)) {
+    await firestore.doc(docPath).set(data);
   }
   const winnerRef = firestore.collection("users").doc("winner1");
   const ownerRef = firestore.collection("users").doc("owner1");
