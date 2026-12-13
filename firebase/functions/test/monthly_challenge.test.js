@@ -301,10 +301,11 @@ test("validation periode explicite refuse les bornes et objectifs invalides", ()
     end_date: timestampFromIso("2026-09-06T00:00:00.000+02:00"),
   };
   assert.doesNotThrow(() => validateMonthlyChallengeConfig(normalizeMonthlyChallengeConfig(base), {requireExplicitPeriod: true, requireCompleteWhenEnabled: true}));
-  assert.throws(() => validateMonthlyChallengeConfig(normalizeMonthlyChallengeConfig({...base, start_date: timestampFromIso("2026-09-07T00:00:00.000+02:00")}), {requireExplicitPeriod: true}), /periode/);
-  assert.throws(() => validateMonthlyChallengeConfig(normalizeMonthlyChallengeConfig({...base, start_date: timestampFromIso("2026-09-30T00:00:00.000+02:00"), end_date: timestampFromIso("2026-10-01T00:00:00.000+02:00")}), {requireExplicitPeriod: true}), /periode/);
-  assert.throws(() => validateMonthlyChallengeConfig(normalizeMonthlyChallengeConfig({...base, target_days: 3}), {requireExplicitPeriod: true}), /duree/);
-  assert.throws(() => validateMonthlyChallengeConfig(normalizeMonthlyChallengeConfig({...base, target_days: 0}), {requireExplicitPeriod: true}), /target_days/);
+  assert.throws(() => validateMonthlyChallengeConfig(normalizeMonthlyChallengeConfig({...base, start_date: timestampFromIso("2026-09-07T00:00:00.000+02:00")}), {requireExplicitPeriod: true}), /date de fin/);
+  // A period may run over several months.
+  assert.doesNotThrow(() => validateMonthlyChallengeConfig(normalizeMonthlyChallengeConfig({...base, start_date: timestampFromIso("2026-09-30T00:00:00.000+02:00"), end_date: timestampFromIso("2026-10-01T00:00:00.000+02:00")}), {requireExplicitPeriod: true}));
+  assert.throws(() => validateMonthlyChallengeConfig(normalizeMonthlyChallengeConfig({...base, target_days: 3}), {requireExplicitPeriod: true}), /durée/);
+  assert.throws(() => validateMonthlyChallengeConfig(normalizeMonthlyChallengeConfig({...base, target_days: 0}), {requireExplicitPeriod: true}), /au moins 1 jour/);
 });
 
 test("premiere participation de la journee -> +1", async () => {

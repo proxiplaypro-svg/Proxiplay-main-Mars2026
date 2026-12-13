@@ -177,6 +177,39 @@ function getInclusivePeriodDays(startDayKey, endDayKey) {
   return Math.floor((Date.UTC(endYear, endMonth - 1, endDay) - Date.UTC(startYear, startMonth - 1, startDay)) / 86400000) + 1;
 }
 
+// Paris days covered by a campaign, both included. Campaigns carry explicit
+// start and end dates, over any months or years; former ones only have a
+// month and cover it entirely.
+function getChallengePeriod(config) {
+  if (config?.start_date && config?.end_date) {
+    return {
+      startDayKey: getParisDayKey(config.start_date.toDate()),
+      endDayKey: getParisDayKey(config.end_date.toDate()),
+    };
+  }
+  const days = getDaysInMonth(config?.month);
+  return days ? {
+    startDayKey: `${config.month}-01`,
+    endDayKey: `${config.month}-${String(days).padStart(2, "0")}`,
+  } : null;
+}
+
+function isDayInChallengePeriod(config, dayKey) {
+  const period = getChallengePeriod(config);
+  return period !== null &&
+    period.startDayKey <= dayKey && dayKey <= period.endDayKey;
+}
+
+function formatDayKey(dayKey) {
+  return dayKey.split("-").reverse().join("/");
+}
+
+function formatLongDayKey(dayKey) {
+  return new Intl.DateTimeFormat("fr-FR", {
+    timeZone: "UTC", day: "numeric", month: "long", year: "numeric",
+  }).format(new Date(`${dayKey}T12:00:00Z`));
+}
+
 function normalizeMonthlyChallengeConfig(raw) {
   const startDate = toTimestamp(raw?.start_date ?? raw?.startDate);
   const endDate = toTimestamp(raw?.end_date ?? raw?.endDate);
@@ -270,24 +303,39 @@ async function getChallengeConfigForType(type, monthKey) {
   return normalizeMonthlyChallengeConfig({type, month: monthKey});
 }
 
-async function getActiveMonthlyChallengeConfigs(monthKey) {
+// Every enabled campaign. `read` is transaction.get or a plain read, so plays,
+// cards, draws and admin checks all share the same source. The former single
+// document (app_config/monthly_challenge) is only a copy: it counts when its
+// campaign does not exist in the collection, otherwise a campaign stopped
+// there would come back through it.
+async function loadEnabledChallenges(read) {
   const [configsSnap, legacySnap] = await Promise.all([
-    db.collection(kMonthlyChallengesCollection).where("month", "==", monthKey).get(),
-    getMonthlyChallengeConfigRef().get(),
+    read(db.collection(kMonthlyChallengesCollection).where("enabled", "==", true)),
+    read(getMonthlyChallengeConfigRef()),
   ]);
-  const configs = configsSnap.docs
-    .map((snap) => normalizeMonthlyChallengeConfig(snap.data() || {}))
-    .filter((config) => config.enabled && config.month === monthKey);
-  const hasAttendance = configs.some(
-    (config) => config.type === kAttendanceChallengeType,
-  );
-  const legacy = normalizeMonthlyChallengeConfig(
-    legacySnap.exists ? legacySnap.data() || {} : {},
-  );
-  if (legacy.enabled && legacy.month === monthKey && !hasAttendance) {
-    configs.push({...legacy, challenge_id: monthKey, type: kAttendanceChallengeType});
+  const challenges = configsSnap.docs.map((snap) => {
+    const config = normalizeMonthlyChallengeConfig(snap.data() || {});
+    return {config: {...config, challenge_id: snap.id}, ref: snap.ref};
+  });
+  const legacyData = legacySnap.exists ? legacySnap.data() || {} : {};
+  const legacy = normalizeMonthlyChallengeConfig(legacyData);
+  if (legacy.enabled && isMonthKey(legacy.month)) {
+    const id = getTrimmedString(legacyData.challenge_id) || legacy.month;
+    const original = await read(getMonthlyChallengeConfigDocRef(id));
+    if (!original.exists) {
+      challenges.push({
+        config: {...legacy, challenge_id: id, type: kAttendanceChallengeType},
+        ref: getMonthlyChallengeConfigRef(),
+      });
+    }
   }
-  return configs;
+  return challenges;
+}
+
+async function getActiveMonthlyChallengeConfigs(dayKey) {
+  const challenges = await loadEnabledChallenges((target) => target.get());
+  return challenges.map(({config}) => config)
+    .filter((config) => isDayInChallengePeriod(config, dayKey));
 }
 
 function getMonthlyChallengeUserStateRef(userRef, challengeId) {
@@ -338,30 +386,10 @@ function getMonthlyChallengeDrawRef(challengeId) {
 }
 
 async function prefetchActiveMonthlyChallenges({uid, userRef, now, transaction}) {
-  const monthKey = getParisMonthKey(now.toDate());
-  const [challengeConfigsSnap, legacyConfigSnap] = await Promise.all([
-    transaction.get(
-      db.collection(kMonthlyChallengesCollection).where("month", "==", monthKey),
-    ),
-    transaction.get(getMonthlyChallengeConfigRef()),
-  ]);
-  const configs = challengeConfigsSnap.docs
-    .map((snap) => ({config: normalizeMonthlyChallengeConfig(snap.data() || {}), ref: snap.ref}))
-    .filter(({config}) => config.enabled && config.month === monthKey);
-  const hasAttendance = configs.some(
-    ({config}) => config.type === kAttendanceChallengeType,
-  );
-  const legacyConfig = normalizeMonthlyChallengeConfig(
-    legacyConfigSnap.exists ? legacyConfigSnap.data() || {} : {},
-  );
-  if (legacyConfig.enabled && legacyConfig.month === monthKey && !hasAttendance) {
-    configs.push({
-      config: {...legacyConfig, challenge_id: monthKey, type: kAttendanceChallengeType},
-      ref: getMonthlyChallengeConfigRef(),
-    });
-  }
-
-  return Promise.all(configs.map(({config, ref}) =>
+  const dayKey = getParisDayKey(now.toDate());
+  const challenges = (await loadEnabledChallenges((target) => transaction.get(target)))
+    .filter(({config}) => isDayInChallengePeriod(config, dayKey));
+  return Promise.all(challenges.map(({config, ref}) =>
     prefetchMonthlyChallengeParticipationState({
       uid,
       userRef,
@@ -464,9 +492,9 @@ function deriveQualifiedDayKey(userState, targetDays) {
   return activeDates[activeDates.length - 1] || "";
 }
 
-function buildMonthlyChallengeTimeline(monthKey, participantDayKeys, qualifiedDayKeys) {
-  const daysInMonth = getDaysInMonth(monthKey);
-  if (daysInMonth <= 0) {
+function buildMonthlyChallengeTimeline(config, participantDayKeys, qualifiedDayKeys) {
+  const period = getChallengePeriod(config);
+  if (!period) {
     return [];
   }
 
@@ -482,12 +510,11 @@ function buildMonthlyChallengeTimeline(monthKey, participantDayKeys, qualifiedDa
   const timeline = [];
   let cumulativeParticipants = 0;
   let cumulativeQualified = 0;
-  for (let day = 1; day <= daysInMonth; day += 1) {
-    const dayKey = `${monthKey}-${String(day).padStart(2, "0")}`;
+  for (let dayKey = period.startDayKey; dayKey <= period.endDayKey; dayKey = getNextParisDayKey(dayKey)) {
     cumulativeParticipants += participantsByDay.get(dayKey) || 0;
     cumulativeQualified += qualifiedByDay.get(dayKey) || 0;
     timeline.push({
-      day,
+      day: Number(dayKey.slice(8)),
       dateKey: dayKey,
       participants: cumulativeParticipants,
       qualified: cumulativeQualified,
@@ -561,7 +588,7 @@ function computeMonthlyChallengeStats(config, monthlyStates, drawData = {}) {
     progressAverageLabel:
       `${averageActiveDays.toFixed(1)} / ${Math.max(1, normalizeNumber(config?.target_days, kDefaultTargetDays))}`,
     distribution: ranges,
-    timeline: buildMonthlyChallengeTimeline(monthKey, participantDayKeys, qualifiedDayKeys),
+    timeline: buildMonthlyChallengeTimeline(config, participantDayKeys, qualifiedDayKeys),
     drawStatus: getTrimmedString(drawData.status),
     eligibleCount: normalizeNumber(drawData.eligible_count, 0),
     winnerUid: getTrimmedString(drawData.winner_uid),
@@ -629,79 +656,53 @@ function isFinalDrawStatus(status) {
 
 function validateMonthlyChallengeConfig(
   config,
-  {requireCompleteWhenEnabled = false, requireExplicitPeriod = false} = {},
+  {requireComplete = false, requireCompleteWhenEnabled = false, requireExplicitPeriod = false} = {},
 ) {
+  const refuse = (message) => {
+    throw new functions.https.HttpsError("invalid-argument", message);
+  };
   if (!config || typeof config !== "object") {
-    throw new functions.https.HttpsError(
-      "invalid-argument",
-      "Configuration de defi mensuel invalide.",
-    );
+    refuse("Configuration du défi invalide.");
   }
 
-  if (!isMonthKey(config.month) || !parseMonthKey(config.month)) {
-    throw new functions.https.HttpsError(
-      "invalid-argument",
-      "Le mois doit etre un YYYY-MM valide.",
-    );
+  const explicitPeriod = Boolean(config.start_date || config.end_date);
+  if ((requireExplicitPeriod || explicitPeriod) && !config.start_date) {
+    refuse("La date de début est obligatoire.");
   }
-
-  const hasStartDate = Boolean(config.start_date);
-  const hasEndDate = Boolean(config.end_date);
-  if (requireExplicitPeriod && !hasStartDate) {
-    throw new functions.https.HttpsError("invalid-argument", "start_date et end_date sont obligatoires.");
+  if ((requireExplicitPeriod || explicitPeriod) && !config.end_date) {
+    refuse("La date de fin est obligatoire.");
   }
-  if (hasStartDate !== hasEndDate) {
-    throw new functions.https.HttpsError("invalid-argument", "start_date et end_date sont obligatoires ensemble.");
+  const period = getChallengePeriod(config);
+  if (!period) {
+    refuse("Le mois du défi doit être au format AAAA-MM.");
   }
-  if (hasStartDate) {
-    const startDayKey = getParisDayKey(config.start_date.toDate());
-    const endDayKey = getParisDayKey(config.end_date.toDate());
-    if (endDayKey < startDayKey || startDayKey.slice(0, 7) !== endDayKey.slice(0, 7)) {
-      throw new functions.https.HttpsError("invalid-argument", "La periode doit etre ordonnee et rester dans le meme mois.");
-    }
-    if (config.month !== startDayKey.slice(0, 7)) {
-      throw new functions.https.HttpsError("invalid-argument", "month doit correspondre a start_date.");
-    }
-    if (config.target_days > getInclusivePeriodDays(startDayKey, endDayKey)) {
-      throw new functions.https.HttpsError("invalid-argument", "target_days ne peut pas depasser la duree de la periode.");
-    }
+  const days = getInclusivePeriodDays(period.startDayKey, period.endDayKey);
+  if (days < 1) {
+    refuse("La date de fin doit être le même jour ou après la date de début.");
   }
-
-  const daysInMonth = getDaysInMonth(config.month);
-  if (config.target_days < 1 || config.target_days > daysInMonth) {
-    throw new functions.https.HttpsError(
-      "invalid-argument",
-      `target_days doit etre compris entre 1 et ${daysInMonth}.`,
-    );
+  if (config.target_days < 1) {
+    refuse("L'objectif doit être d'au moins 1 jour.");
+  }
+  if (config.target_days > days) {
+    refuse(`L'objectif (${config.target_days} jours) dépasse la durée de la période (${days} jours).`);
   }
 
   if (!config.draw_date) {
-    throw new functions.https.HttpsError(
-      "invalid-argument",
-      "La date de tirage est obligatoire.",
-    );
+    refuse("La date de tirage est obligatoire.");
+  }
+  const earliestDrawDate = explicitPeriod ?
+    getParisMidnightTimestamp(getNextParisDayKey(period.endDayKey)).toDate() :
+    getChallengePeriodEnd(config.month);
+  if (config.draw_date.toDate().getTime() < earliestDrawDate.getTime()) {
+    refuse("Le tirage doit avoir lieu après la fin de la période.");
   }
 
-  const explicitPeriodDrawDate = hasStartDate && hasEndDate ?
-    getParisMidnightTimestamp(
-      getNextParisDayKey(getParisDayKey(config.end_date.toDate())),
-    ) :
-    null;
-  const periodEnd = getChallengePeriodEnd(config.month);
-  const earliestDrawDate = explicitPeriodDrawDate?.toDate() || periodEnd;
-  if (!earliestDrawDate || config.draw_date.toDate().getTime() < earliestDrawDate.getTime()) {
-    throw new functions.https.HttpsError(
-      "invalid-argument",
-      "La date de tirage doit etre posterieure a la fin du mois du defi.",
-    );
-  }
-
-  if (requireCompleteWhenEnabled) {
-    if (!config.title || !config.prize_title) {
-      throw new functions.https.HttpsError(
-        "invalid-argument",
-        "Titre et lot sont obligatoires lorsque le defi est active.",
-      );
+  if (requireComplete || requireCompleteWhenEnabled) {
+    if (!config.title) {
+      refuse("Le titre est obligatoire.");
+    }
+    if (!config.prize_title) {
+      refuse("Le lot est obligatoire.");
     }
   }
 }
@@ -820,12 +821,12 @@ async function assertIsAdmin(context) {
 async function ensureChallengeQualificationForUser({
   uid,
   userRef,
-  monthKey,
   config,
   now,
 }) {
-  const stateRef = getMonthlyChallengeUserStateRef(userRef, monthKey);
-  const entryRef = getMonthlyChallengeEntryRef(monthKey, uid);
+  const challengeId = config.challenge_id || getChallengeId(config.type, config.month);
+  const stateRef = getMonthlyChallengeUserStateRef(userRef, challengeId);
+  const entryRef = getMonthlyChallengeEntryRef(challengeId, uid);
   return db.runTransaction(async (transaction) => {
     const [stateSnap, entrySnap] = await Promise.all([
       transaction.get(stateRef),
@@ -854,7 +855,9 @@ async function ensureChallengeQualificationForUser({
     if (!entrySnap.exists) {
       transaction.set(entryRef, {
         uid,
-        month: monthKey,
+        month: config.month,
+        challenge_id: challengeId,
+        type: config.type || kAttendanceChallengeType,
         user_ref: userRef,
         status: "qualified",
         qualified_at: patch.qualified_at || now,
@@ -967,7 +970,6 @@ async function trackMonthlyChallengeParticipation({
       transaction,
     }));
   const {
-    monthKey,
     challengeId,
     stateRef,
     entryRef,
@@ -980,7 +982,7 @@ async function trackMonthlyChallengeParticipation({
   );
   const dayKey = getParisDayKey(now.toDate());
 
-  if (!config.enabled || !isMonthKey(config.month) || config.month !== monthKey) {
+  if (!config.enabled || !isDayInChallengePeriod(config, dayKey)) {
     return {
       tracked: false,
       challengeId,
@@ -988,14 +990,9 @@ async function trackMonthlyChallengeParticipation({
       notifications: [],
     };
   }
-
-  if (config.start_date && config.end_date) {
-    const startDayKey = getParisDayKey(config.start_date.toDate());
-    const endDayKey = getParisDayKey(config.end_date.toDate());
-    if (dayKey < startDayKey || dayKey > endDayKey) {
-      return {tracked: false, challengeId, config, notifications: []};
-    }
-  }
+  // The campaign's month (the one it starts in) tags progress and entries for
+  // the whole period: draw, reconciliation and stats look them up by it.
+  const monthKey = config.month;
 
   const state = stateSnap.exists ? stateSnap.data() || {} : {};
   const activeDates = sanitizeStringArray(state.active_dates);
@@ -1081,8 +1078,8 @@ async function trackMonthlyChallengeParticipation({
       key: "qualified",
       title: "Tu es qualifie !",
       body: config.type === kMerchantChallengeType ?
-        `Tu participes au tirage du Commercant du mois${config.enseigne_name ? ` chez ${config.enseigne_name}` : ""}.` :
-        "Tu participes maintenant au tirage Proxiplay du Defi du mois.",
+        `Tu participes maintenant au tirage du Défi Proxiplay${config.enseigne_name ? ` chez ${config.enseigne_name}` : ""}.` :
+        "Tu participes maintenant au tirage du Défi Proxiplay.",
     });
   } else {
     const reminderKey = getProgressNotificationKey(remainingDays);
@@ -1100,13 +1097,9 @@ async function trackMonthlyChallengeParticipation({
       notifications.push({
         key: reminderKey,
         title: remainingDays === 1 ? "Plus qu'un jour !" : "Plus que 3 jours",
-        body: config.type === kMerchantChallengeType ?
-          (remainingDays === 1 ?
-            `Reviens jouer encore un jour pour participer au tirage du Commercant du mois${config.enseigne_name ? ` chez ${config.enseigne_name}` : ""}.` :
-            "Encore 3 jours actifs pour participer au tirage du Commercant du mois.") :
-          (remainingDays === 1 ?
-            "Plus qu'un jour pour participer au tirage du Defi Proxiplay." :
-            "Encore 3 jours actifs ce mois-ci pour participer au tirage Proxiplay."),
+        body: `${remainingDays === 1 ? "Joue encore un jour" : "Joue encore 3 jours différents"} ` +
+          `avant la fin du défi, le ${formatLongDayKey(getChallengePeriod(config).endDayKey)}, ` +
+          `pour participer au tirage${config.enseigne_name ? ` chez ${config.enseigne_name}` : ""}.`,
       });
     }
   }
@@ -1393,8 +1386,8 @@ async function drawWinnerForMonthlyChallenge(config, triggerSource) {
         {
           title: "Felicitations !",
           body: config.type === kMerchantChallengeType ?
-            `Tu as remporte le Commercant du mois${config.enseigne_name ? ` chez ${config.enseigne_name}` : ""} !` :
-            "Tu as remporte le Defi Proxiplay du mois.",
+            `Tu as remporté le Défi Proxiplay${config.enseigne_name ? ` chez ${config.enseigne_name}` : ""} !` :
+            "Tu as remporté le Défi Proxiplay.",
           userRefOrPath: `users/${result.winnerUid}`,
           createdBy: `system/monthly_challenge_draw/${challengeId}`,
         },
@@ -1415,12 +1408,15 @@ const getMonthlyChallengeStateCallable = functions
       );
     }
     const userRef = db.collection("users").doc(context.auth.uid);
-    const configSnap = await getMonthlyChallengeConfigRef().get();
-    const config = normalizeMonthlyChallengeConfig(
-      configSnap.exists ? configSnap.data() : {},
+    const now = getNowTimestamp(admin);
+    const active = await getActiveMonthlyChallengeConfigs(getParisDayKey(now.toDate()));
+    const config = active.find((item) => item.type === kAttendanceChallengeType) ||
+      active[0] || normalizeMonthlyChallengeConfig({});
+    const stateRef = getMonthlyChallengeUserStateRef(
+      userRef,
+      config.challenge_id || getParisMonthKey(now.toDate()),
     );
-    const monthKey = isMonthKey(config.month) ? config.month : getParisMonthKey();
-    const stateSnap = await getMonthlyChallengeUserStateRef(userRef, monthKey).get();
+    const stateSnap = await stateRef.get();
     const userState = stateSnap.exists ? stateSnap.data() || {} : {};
     const state = buildChallengeStateResponse(config, userState);
 
@@ -1432,11 +1428,10 @@ const getMonthlyChallengeStateCallable = functions
       await ensureChallengeQualificationForUser({
         uid: context.auth.uid,
         userRef,
-        monthKey,
         config,
-        now: getNowTimestamp(admin),
+        now,
       });
-      const refreshedSnap = await getMonthlyChallengeUserStateRef(userRef, monthKey).get();
+      const refreshedSnap = await stateRef.get();
       return buildChallengeStateResponse(
         config,
         refreshedSnap.exists ? refreshedSnap.data() || {} : {},
@@ -1457,7 +1452,9 @@ const getMonthlyChallengesStateCallable = functions
       );
     }
     const userRef = db.collection("users").doc(context.auth.uid);
-    const configs = await getActiveMonthlyChallengeConfigs(getParisMonthKey());
+    const configs = await getActiveMonthlyChallengeConfigs(
+      getParisDayKey(getNowTimestamp(admin).toDate()),
+    );
     const challenges = await Promise.all(configs.map(async (config) => {
       const stateSnap = await getMonthlyChallengeUserStateRef(
         userRef,
@@ -1471,16 +1468,43 @@ const getMonthlyChallengesStateCallable = functions
     return {challenges};
   });
 
+// A campaign is addressed by its id; month and type remain accepted for the
+// former one-campaign-per-month screens.
+async function getRequestedChallengeConfig(data) {
+  const challengeId = getTrimmedString(data?.challenge_id);
+  if (challengeId) {
+    const snap = /^[\w-]+$/.test(challengeId) ?
+      await getMonthlyChallengeConfigDocRef(challengeId).get() : null;
+    if (!snap?.exists) {
+      throw new functions.https.HttpsError("not-found", "Cette campagne n'existe pas.");
+    }
+    return {...normalizeMonthlyChallengeConfig(snap.data() || {}), challenge_id: challengeId};
+  }
+  const type = data?.type === kMerchantChallengeType ||
+    data?.type === kLegacyRestaurantChallengeType ?
+    kMerchantChallengeType : kAttendanceChallengeType;
+  return getChallengeConfigForType(
+    type,
+    getTrimmedString(data?.month) || getParisMonthKey(),
+  );
+}
+
+// Players' progress in a campaign. The collection group also returns the
+// campaign documents themselves (same collection name, no parent user).
+async function getChallengeUserStates(config) {
+  if (!isMonthKey(config.month)) return [];
+  const snap = await db.collectionGroup("monthly_challenges")
+    .where("month", "==", config.month).get();
+  return snap.docs.filter((doc) => doc.ref.parent.parent &&
+    getTrimmedString(doc.data()?.challenge_id || doc.id) === config.challenge_id);
+}
+
 const adminGetMonthlyChallengeConfigCallable = functions
   .region(kFunctionsRegion)
   .runWith({timeoutSeconds: 30, memory: "256MB"})
   .https.onCall(async (data, context) => {
     await assertIsAdmin(context);
-    const type = data?.type === kMerchantChallengeType ||
-      data?.type === kLegacyRestaurantChallengeType ?
-      kMerchantChallengeType : kAttendanceChallengeType;
-    const month = getTrimmedString(data?.month) || getParisMonthKey();
-    const config = await getChallengeConfigForType(type, month);
+    const config = await getRequestedChallengeConfig(data);
     const [stored, draw] = await Promise.all([
       getMonthlyChallengeConfigDocRef(config.challenge_id).get(),
       getMonthlyChallengeDrawRef(config.challenge_id).get(),
@@ -1492,90 +1516,133 @@ const adminGetMonthlyChallengeConfigCallable = functions
     };
   });
 
+function samePeriodAndTarget(left, right) {
+  const a = getChallengePeriod(left);
+  const b = getChallengePeriod(right);
+  return a?.startDayKey === b?.startDayKey && a?.endDayKey === b?.endDayKey &&
+    left.target_days === right.target_days;
+}
+
+// A new campaign never takes the id of an existing one, even with the same
+// dates: progress, entries, draw and lot all hang on that id.
+async function getFreeChallengeId(transaction, config) {
+  const {startDayKey, endDayKey} = getChallengePeriod(config);
+  const base = `${config.type === kMerchantChallengeType ? "merchant_" : ""}${startDayKey}_${endDayKey}`;
+  for (let attempt = 1; ; attempt += 1) {
+    const id = attempt === 1 ? base : `${base}-${attempt}`;
+    if (!(await transaction.get(getMonthlyChallengeConfigDocRef(id))).exists) return id;
+  }
+}
+
 const adminUpsertMonthlyChallengeCallable = functions
   .region(kFunctionsRegion)
   .runWith({timeoutSeconds: 60, memory: "256MB"})
   .https.onCall(async (data, context) => {
     await assertIsAdmin(context);
+    const refuse = (message, code = "failed-precondition") => {
+      throw new functions.https.HttpsError(code, message);
+    };
+    const create = data?.create === true;
+    const cancel = data?.cancel === true;
     const payload = normalizeMonthlyChallengeConfig(data || {});
     const isModernWrite = Boolean(getTrimmedString(data?.type) || getTrimmedString(data?.challenge_id));
-    if (isModernWrite && payload.type === kMerchantChallengeType && !payload.enseigne_ref) {
-      throw new functions.https.HttpsError("invalid-argument", "Une enseigne est obligatoire pour le Commercant du mois.");
-    }
-    if (payload.enabled) {
-      validateMonthlyChallengeConfig(payload, {requireCompleteWhenEnabled: true, requireExplicitPeriod: isModernWrite});
-    } else if (payload.month || payload.draw_date || payload.start_date || payload.end_date) {
+    if (!/^[\w-]+$/.test(payload.challenge_id)) {
       validateMonthlyChallengeConfig(payload, {requireExplicitPeriod: isModernWrite});
+      refuse("Identifiant de campagne invalide.", "invalid-argument");
     }
+    const today = getParisDayKey(getNowTimestamp(admin).toDate());
+    const stateDocs = create ? [] : await getChallengeUserStates(payload);
 
-    const configRef = getMonthlyChallengeConfigDocRef(payload.challenge_id);
-    const existingSnap = await configRef.get();
-    const existingConfig = normalizeMonthlyChallengeConfig(
-      existingSnap.exists ? existingSnap.data() : {},
-    );
-    // Once its period has started, an enabled challenge can no longer be
-    // switched off (that would silently skip the draw of qualified players)
-    // until its draw is final. Stopping it without a draw is an explicit,
-    // recorded cancellation.
-    const cancel = data?.cancel === true;
-    const periodStartMs = existingConfig.start_date?.toMillis() ??
-      (isMonthKey(existingConfig.month) ?
-        getParisMidnightTimestamp(`${existingConfig.month}-01`).toMillis() : null);
-    const periodStarted = existingSnap.exists && existingConfig.enabled &&
-      periodStartMs != null && getNowTimestamp(admin).toMillis() >= periodStartMs;
-    if (periodStarted && !payload.enabled) {
-      const drawSnap = await getMonthlyChallengeDrawRef(payload.challenge_id).get();
-      const drawFinal = drawSnap.exists && isFinalDrawStatus(drawSnap.data()?.status);
-      if (!drawFinal && !cancel) {
-        throw new functions.https.HttpsError(
-          "failed-precondition",
-          "Ce defi a commence : il ne peut plus etre desactive. Pour l'arreter sans tirage, utilisez l'annulation.",
-        );
+    return db.runTransaction(async (transaction) => {
+      const requestedRef = getMonthlyChallengeConfigDocRef(payload.challenge_id);
+      const [existingSnap, drawSnap] = create ? [null, null] : await Promise.all([
+        transaction.get(requestedRef),
+        transaction.get(getMonthlyChallengeDrawRef(payload.challenge_id)),
+      ]);
+      if ((data?.create === false || cancel) && !existingSnap?.exists) {
+        refuse("Cette campagne n'existe pas.", "not-found");
       }
-    }
-    const cancellation = cancel && !payload.enabled ? {
-      cancelled: true,
-      cancelled_at: admin.firestore.FieldValue.serverTimestamp(),
-      cancelled_by: context.auth.uid,
-    } : {};
-    const structuralFieldsChanged =
-      existingConfig.month !== payload.month ||
-      existingConfig.target_days !== payload.target_days ||
-      (existingConfig.draw_date?.toMillis() || 0) !==
-        (payload.draw_date?.toMillis() || 0);
-    const monthsToCheck = [...new Set(
-      [existingConfig.month, payload.month].filter((month) => isMonthKey(month)),
-    )];
-    if (structuralFieldsChanged && monthsToCheck.length > 0) {
-      const startedChecks = await Promise.all(
-        monthsToCheck.map((month) =>
-          db
-            .collectionGroup("monthly_challenges")
-            .where("month", "==", month)
-            .limit(1)
-            .get(),
-        ),
-      );
-      if (startedChecks.some((snap) => snap.docs.some((doc) =>
-        getTrimmedString(doc.data()?.challenge_id || doc.id) === payload.challenge_id,
-      ))) {
-        throw new functions.https.HttpsError(
-          "failed-precondition",
-          "Le defi a deja commence. Le mois, target_days et draw_date sont figes.",
-        );
-      }
-    }
+      const existingData = existingSnap?.exists ? existingSnap.data() || {} : null;
+      const existing = existingData && normalizeMonthlyChallengeConfig(existingData);
+      const period = existing && getChallengePeriod(existing);
+      const drawn = isFinalDrawStatus(drawSnap?.data()?.status);
+      const stamp = {
+        updated_at: admin.firestore.FieldValue.serverTimestamp(),
+        updated_by: context.auth.uid,
+      };
 
-    await configRef.set({
-      ...payload,
-      ...cancellation,
-      updated_at: admin.firestore.FieldValue.serverTimestamp(),
-      updated_by: context.auth.uid,
-    }, {merge: true});
-    return {
-      ok: true,
-      config: payload,
-    };
+      // Stopping a campaign never rewrites its content.
+      if (existing && !payload.enabled && (cancel || drawn)) {
+        if (cancel && drawn) refuse("Le tirage de cette campagne a déjà été effectué.");
+        transaction.set(requestedRef, {
+          enabled: false,
+          ...(cancel ? {
+            cancelled: true,
+            cancelled_at: admin.firestore.FieldValue.serverTimestamp(),
+            cancelled_by: context.auth.uid,
+          } : {}),
+          ...stamp,
+        }, {merge: true});
+        return {ok: true, config: serializeConfigForClient({...existing, challenge_id: requestedRef.id, enabled: false})};
+      }
+
+      // A campaign that has been drawn, cancelled or is over is history.
+      if (drawn) {
+        refuse("Le tirage de cette campagne a déjà été effectué : elle ne peut plus être modifiée. Créez une nouvelle campagne.");
+      }
+      if (existingData?.cancelled === true) {
+        refuse("Cette campagne a été annulée : elle ne peut plus être modifiée. Créez une nouvelle campagne.");
+      }
+      if (period && period.endDayKey < today &&
+        (!existing.enabled || !samePeriodAndTarget(existing, payload))) {
+        refuse("Cette campagne est terminée : elle ne peut plus être modifiée. Créez une nouvelle campagne.");
+      }
+
+      validateMonthlyChallengeConfig(payload, {requireComplete: true, requireExplicitPeriod: isModernWrite});
+      if (isModernWrite && payload.type === kMerchantChallengeType && !payload.enseigne_ref) {
+        refuse("Une enseigne est obligatoire pour un défi avec commerçant partenaire.", "invalid-argument");
+      }
+      if (!existing && getChallengePeriod(payload).endDayKey < today) {
+        refuse("La date de fin est déjà passée.", "invalid-argument");
+      }
+      // Once its period has started, an enabled campaign can no longer be
+      // switched off (that would silently skip the draw of qualified players)
+      // until its draw is final. Stopping it without a draw is an explicit,
+      // recorded cancellation.
+      if (existing?.enabled && period && period.startDayKey <= today && !payload.enabled) {
+        refuse("Cette campagne a commencé : elle ne peut plus être désactivée. Pour l'arrêter sans tirage, utilisez l'annulation.");
+      }
+      if (existing && stateDocs.length > 0 && !samePeriodAndTarget(existing, payload)) {
+        refuse("Cette campagne a déjà commencé : sa période et son objectif sont figés.");
+      }
+
+      // One active campaign at a time. Read in the same transaction as the
+      // write, so two simultaneous saves cannot both pass.
+      if (payload.enabled) {
+        const wanted = getChallengePeriod(payload);
+        const others = await loadEnabledChallenges((target) => transaction.get(target));
+        for (const {config} of others) {
+          if (!create && config.challenge_id === payload.challenge_id) continue;
+          const other = getChallengePeriod(config);
+          if (other && other.startDayKey <= wanted.endDayKey && wanted.startDayKey <= other.endDayKey) {
+            refuse(`Une autre campagne est déjà active sur cette période : « ${config.title || config.challenge_id} », ` +
+              `du ${formatDayKey(other.startDayKey)} au ${formatDayKey(other.endDayKey)}. Une seule campagne peut être active à la fois.`);
+          }
+        }
+      }
+
+      const challengeId = create ? await getFreeChallengeId(transaction, payload) : payload.challenge_id;
+      const saved = {...payload, challenge_id: challengeId};
+      transaction.set(getMonthlyChallengeConfigDocRef(challengeId), {
+        ...saved,
+        ...(existing ? {} : {
+          created_at: admin.firestore.FieldValue.serverTimestamp(),
+          created_by: context.auth.uid,
+        }),
+        ...stamp,
+      }, {merge: true});
+      return {ok: true, config: serializeConfigForClient(saved)};
+    });
   });
 
 const adminGetMonthlyChallengeStatsCallable = functions
@@ -1583,25 +1650,10 @@ const adminGetMonthlyChallengeStatsCallable = functions
   .runWith({timeoutSeconds: 120, memory: "512MB"})
   .https.onCall(async (data, context) => {
     await assertIsAdmin(context);
-    const type = data?.type === kMerchantChallengeType ||
-      data?.type === kLegacyRestaurantChallengeType ?
-      kMerchantChallengeType : kAttendanceChallengeType;
-    const config = await getChallengeConfigForType(
-      type,
-      getTrimmedString(data?.month) || getParisMonthKey(),
-    );
+    const config = await getRequestedChallengeConfig(data);
     const monthKey = config.month;
     const challengeId = config.challenge_id;
-    let monthlyStates = [];
-    if (isMonthKey(monthKey)) {
-      const statesSnap = await db
-        .collectionGroup("monthly_challenges")
-        .where("month", "==", monthKey)
-        .get();
-      monthlyStates = statesSnap.docs
-        .filter((doc) => getTrimmedString(doc.data()?.challenge_id || doc.id) === challengeId)
-        .map((doc) => doc.data() || {});
-    }
+    const monthlyStates = (await getChallengeUserStates(config)).map((doc) => doc.data() || {});
     const drawSnap = isMonthKey(monthKey) ?
       await getMonthlyChallengeDrawRef(challengeId).get() :
       null;
@@ -1620,13 +1672,7 @@ const adminRunMonthlyChallengeDrawCallable = functions
   .runWith({timeoutSeconds: 180, memory: "512MB"})
   .https.onCall(async (data, context) => {
     await assertIsAdmin(context);
-    const type = data?.type === kMerchantChallengeType ||
-      data?.type === kLegacyRestaurantChallengeType ?
-      kMerchantChallengeType : kAttendanceChallengeType;
-    const config = await getChallengeConfigForType(
-      type,
-      getTrimmedString(data?.month) || getParisMonthKey(),
-    );
+    const config = await getRequestedChallengeConfig(data);
     validateDrawExecutionOrThrow(config, getNowTimestamp(admin));
     return drawWinnerForMonthlyChallenge(config, "admin");
   });
@@ -1640,22 +1686,8 @@ const drawMonthlyChallengeWinnerScheduled = functions.pubsub
       name: "drawMonthlyChallengeWinner",
       logger: functions.logger,
       load: async () => {
-        const [configsSnap, legacySnap] = await Promise.all([
-          db.collection(kMonthlyChallengesCollection).where("enabled", "==", true).get(),
-          getMonthlyChallengeConfigRef().get(),
-        ]);
-        const configs = configsSnap.docs.map((snap) =>
-          normalizeMonthlyChallengeConfig(snap.data() || {}),
-        );
-        const legacy = normalizeMonthlyChallengeConfig(
-          legacySnap.exists ? legacySnap.data() || {} : {},
-        );
-        if (legacy.enabled && !configs.some((config) =>
-          config.type === kAttendanceChallengeType && config.month === legacy.month,
-        )) {
-          configs.push({...legacy, challenge_id: legacy.month, type: kAttendanceChallengeType});
-        }
-        return configs.map(config => ({id: config.challenge_id, config}));
+        const challenges = await loadEnabledChallenges((target) => target.get());
+        return challenges.map(({config}) => ({id: config.challenge_id, config}));
       },
       draw: async ({config}) => {
         // A future draw is expected; invalid configuration and runtime failures are not.
