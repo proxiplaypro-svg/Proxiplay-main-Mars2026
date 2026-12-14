@@ -19,7 +19,8 @@ Mise à jour : 14/12/2026.
 - [ ] 12. Ajouter la popup « À demain ! » lorsque le joueur a épuisé toutes ses parties, bonus compris, avec
       l'option « J'ai compris, ne plus afficher ce message ».
 - [ ] 13. Placer la rubrique « Le jeu du parrainage » selon le statut réel de la campagne : emplacement actuel si elle
-      est active, tout en bas de l'accueil, après « Jeux terminés », une fois le tirage effectué. Respecter le masquage Admin,
+      est active, juste après « Jeux terminés » et avant les bandeaux parrainage commerçant et publicité, une fois le
+      tirage effectué. Respecter le masquage Admin,
       supprimer le délai automatique de 14 jours, ne considérer que le dernier jeu tiré sans faire réapparaître
       les anciens jeux masqués et corriger la prise en compte du masquage lors du rafraîchissement de l'accueil.
       Admin en production ; application à développer. Précisions ci-dessous.
@@ -50,9 +51,10 @@ Fichier : `lib/pages/joueur/home_joueur_page/home_joueur_page_widget.dart`
       réglage séparé.
 - [ ] Jeu actif : emplacement prioritaire actuel inchangé.
 - [ ] Nouvelle campagne activée, à la main ou automatiquement : retour automatique à l'emplacement prioritaire.
-- [ ] Tirage effectué, jeu terminé et visible : la rubrique complète passe tout en bas de l'accueil, après
-      « JEUX TERMINÉS », le parrainage commerçant et le bandeau publicitaire (`_buildAdHomeReferralBannerZone`).
-      Même emplacement, en bas de page, sur l'accueil filtré par valeur de lot (`prize_value_filtered`).
+- [ ] Tirage effectué, jeu terminé et visible : la rubrique complète passe juste après « JEUX TERMINÉS »,
+      avant le parrainage commerçant (`_buildMerchantReferralZone`) et le bandeau publicitaire
+      (`_buildAdHomeReferralBannerZone`). Sur l'accueil filtré par valeur de lot (`prize_value_filtered`), sans
+      « JEUX TERMINÉS » : après la dernière rubrique de jeux, avant ces deux mêmes bandeaux.
 - [ ] Rubrique terminée : conserver le visuel du lot, le nom du gagnant et le message « Le tirage a eu lieu, merci
       à tous les parrains ! ».
 - [ ] Ne pas modifier l'ordre des autres rubriques.
