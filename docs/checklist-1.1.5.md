@@ -24,6 +24,10 @@ Mise à jour : 14/12/2026.
       supprimer le délai automatique de 14 jours, ne considérer que le dernier jeu tiré sans faire réapparaître
       les anciens jeux masqués et corriger la prise en compte du masquage lors du rafraîchissement de l'accueil.
       Admin en production ; application à développer. Précisions ci-dessous.
+- [ ] 14. Corriger le singulier et le pluriel du compteur de chances (« 0 chance », « 1 chance », « 2 chances ») et des
+      autres compteurs de l'application. Précisions ci-dessous.
+- [ ] 15. Faire réapparaître la bannière classique de parrainage dès qu'aucun jeu de parrainage n'est actif, quel que
+      soit le nombre de chances restantes. Précisions ci-dessous.
 
 ## 8. Centimes des lots
 
@@ -39,7 +43,7 @@ Pour le défi d'assiduité, le serveur et l'Admin acceptent déjà les centimes.
 
 - [x] Masquer et réafficher un jeu terminé (`ended` <-> `ended_hidden`), développé et testé
 - [x] Déploiement de l'Admin en production le 14/12/2026 (`main` 3e9c3e9)
-- [ ] Masquage du jeu du Grand Morien, par Pascal depuis l'Admin
+- [x] Masquage du jeu du Grand Morien, par Pascal depuis l'Admin (14/12/2026)
 
 Aucune Cloud Function ni règle Firestore à déployer. Le masquage agit déjà sur la 1.1.4.
 
@@ -80,5 +84,59 @@ Fichier : `lib/pages/joueur/home_joueur_page/home_joueur_page_widget.dart`
 
 ### Avant publication
 
-- [ ] Décider si le jeu « Une carte cadeau de 50 € au Grand Morien ! » doit être masqué : sans la limite
-      de 14 jours, il réapparaîtra dans la 1.1.5 s'il est encore visible et qu'aucun jeu n'a été tiré depuis.
+- [ ] Vérifier que le jeu du Grand Morien est toujours dans l'état voulu (masqué depuis le 14/12/2026) : sans la limite
+      de 14 jours, un jeu réaffiché reste visible sans limite de durée.
+
+## 14. Singulier et pluriel des compteurs
+
+Règle en français : singulier pour 0 et 1, pluriel à partir de 2. Dans le code : `n > 1`, jamais `n == 1`.
+
+À corriger côté joueur et commerçant :
+
+- [ ] Compteur de chances, `lib/components/app_bar_joueur_widget.dart` : affiche « 0 chances ».
+- [ ] « Mes lots », `lots_joueur_page_widget.dart` : « 0 lots gagnés », « 0 retirés », « 0 expirés ».
+- [ ] Fiche jeu commerçant, `jeu_detail_commercant_page_widget.dart` : « 0 lots ».
+- [ ] Défi d'assiduité, `bonus_game_card_widget.dart` et `monthly_challenge_banner_widget.dart` : « jours » est fixe,
+      d'où « 1 jours » pour un objectif d'un jour.
+
+À corriger dans les écrans d'administration de l'application :
+
+- [ ] `delete_comm_admin_page_widget.dart` : « 0 jeux en cours », « 1 jeux en cours ».
+- [ ] `monthly_challenge_stats_admin_page_widget.dart` : « 1 jours ».
+
+Côté serveur, indépendant de la version mobile :
+
+- [ ] Notification de fin de jeu suivi (`firebase/functions/index.js`) : « se termine dans 1 jours » si le délai réglé
+      est d'un jour. Cloud Function à déployer séparément, après validation.
+
+Déjà corrects : parties du jour et parties bonus, tickets et chances de la fiche jeu, lots à récupérer du profil,
+jours restants du défi, nombre de joueurs et de commerçants dans l'administration.
+
+- [ ] Test automatique avec 0, 1 et 2 pour chaque compteur corrigé.
+
+## 15. Bannière classique de parrainage sur l'accueil
+
+### Diagnostic (14/12/2026)
+
+Le masquage du jeu n'est pas en cause. Pour les statuts `ended`, `ended_hidden`, `suspended` ou sans jeu,
+`getSharePromoState` répond `showBanner: true`, avec 0, 1 ou 5 chances (vérifié dans l'émulateur avec la configuration
+de production). Seul un jeu actif donne `false`.
+
+Cause : `_buildTopDynamicZone` (`home_joueur_page_widget.dart`) n'affiche la bannière que si le joueur n'a **plus aucune
+chance**, parties bonus comprises (`if (hasRemainingPart) return SizedBox.shrink()`). Condition présente depuis mars 2026,
+identique en 1.1.4. Aucune réponse du serveur ni aucun réglage de l'Admin ne peut la contourner.
+
+### Application : à développer
+
+- [ ] Retirer la condition sur les chances restantes : l'affichage dépend uniquement de `showBanner`.
+- [ ] Jeu actif : le jeu s'affiche, pas la bannière classique.
+- [ ] Aucun jeu actif (terminé, masqué, suspendu ou absent) : bannière classique affichée.
+- [ ] Jeu terminé et visible : la bannière classique et la rubrique du jeu terminé (point 13) peuvent coexister.
+- [ ] Conserver la priorité du message « Bonus parrainage actif » tant que le bonus est valide.
+- [ ] Conserver la désactivation à distance par `app_config/share_promo`, et le masquage si l'état est inconnu.
+- [ ] Adapter `test/referral_bonus_notice_test.dart`, qui vérifie la présence de l'ancienne condition.
+
+### Tests
+
+- [ ] Sur appareil, avec 0, 1 et plusieurs chances : jeu actif, terminé visible, masqué, suspendu, aucun jeu.
+- [ ] Activation puis fin d'un jeu : bascule correcte après rafraîchissement de l'accueil.
