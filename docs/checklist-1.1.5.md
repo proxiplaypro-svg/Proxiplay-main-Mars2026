@@ -18,7 +18,8 @@ Mise à jour : 14/12/2026.
 - [ ] 11. Vérifier le comportement des mises à jour Android et iOS.
 - [ ] 12. Ajouter la popup « À demain ! » lorsque le joueur a épuisé toutes ses parties, bonus compris, avec
       l'option « J'ai compris, ne plus afficher ce message ».
-- [ ] 13. Repositionner le jeu du parrainage terminé après « Jeux terminés », respecter le masquage Admin,
+- [ ] 13. Placer la rubrique « Le jeu du parrainage » selon le statut réel de la campagne : emplacement actuel si elle
+      est active, tout en bas de l'accueil, après « Jeux terminés », une fois le tirage effectué. Respecter le masquage Admin,
       supprimer le délai automatique de 14 jours, ne considérer que le dernier jeu tiré sans faire réapparaître
       les anciens jeux masqués et corriger la prise en compte du masquage lors du rafraîchissement de l'accueil.
       Admin en production ; application à développer. Précisions ci-dessous.
@@ -45,9 +46,16 @@ Aucune Cloud Function ni règle Firestore à déployer. Le masquage agit déjà 
 
 Fichier : `lib/pages/joueur/home_joueur_page/home_joueur_page_widget.dart`
 
-- [ ] Jeu actif : emplacement actuel inchangé.
-- [ ] Jeu terminé et visible : juste après « JEUX TERMINÉS », avant `_buildMerchantReferralZone`.
-      Accueil filtré par valeur de lot (`prize_value_filtered`), sans cette rubrique : en bas de page.
+- [ ] L'emplacement dépend du statut réel de la campagne (`status` et `draw_status`), jamais d'une date ni d'un
+      réglage séparé.
+- [ ] Jeu actif : emplacement prioritaire actuel inchangé.
+- [ ] Nouvelle campagne activée, à la main ou automatiquement : retour automatique à l'emplacement prioritaire.
+- [ ] Tirage effectué, jeu terminé et visible : la rubrique complète passe tout en bas de l'accueil, après
+      « JEUX TERMINÉS », le parrainage commerçant et le bandeau publicitaire (`_buildAdHomeReferralBannerZone`).
+      Même emplacement, en bas de page, sur l'accueil filtré par valeur de lot (`prize_value_filtered`).
+- [ ] Rubrique terminée : conserver le visuel du lot, le nom du gagnant et le message « Le tirage a eu lieu, merci
+      à tous les parrains ! ».
+- [ ] Ne pas modifier l'ordre des autres rubriques.
 - [ ] Jeu masqué (`ended_hidden`) : aucun affichage, aucun espace vide.
 - [ ] Supprimer `_drawnReferralGameDisplayDays` et la disparition après 14 jours.
 - [ ] Ne considérer que **le dernier jeu tiré** : requête sur `draw_status == 'completed'` seul, tri par
@@ -65,7 +73,7 @@ Fichier : `lib/pages/joueur/home_joueur_page/home_joueur_page_widget.dart`
 - [ ] Adapter `test/home_joueur_referral_section_source_test.dart` et
       `test/home_joueur_stream_sharing_source_test.dart` (ordre des rubriques, flux unique).
 - [ ] Sur appareil : actif ; terminé visible ; terminé visible tiré depuis plus de 14 jours ; masqué ;
-      réaffiché ; dernier jeu masqué avec un ancien jeu visible ; nouveau jeu activé après un masquage.
+      réaffiché ; passage d'actif à tiré (la rubrique descend) ; dernier jeu masqué avec un ancien jeu visible ; nouveau jeu activé après un masquage.
 - [ ] Gagnant d'un jeu masqué : le lot reste dans « Mes lots » et peut être retiré.
 
 ### Avant publication
