@@ -26,8 +26,8 @@ Mise à jour : 14/12/2026.
       Admin en production ; application à développer. Précisions ci-dessous.
 - [ ] 14. Corriger le singulier et le pluriel du compteur de chances (« 0 chance », « 1 chance », « 2 chances ») et des
       autres compteurs de l'application. Précisions ci-dessous.
-- [ ] 15. Faire réapparaître la bannière classique de parrainage dès qu'aucun jeu de parrainage n'est actif, quel que
-      soit le nombre de chances restantes. Précisions ci-dessous.
+- [ ] 15. Faire réapparaître automatiquement la bannière classique de parrainage dès que le joueur n'a plus aucune partie,
+      bonus compris, et qu'aucun jeu de parrainage n'est actif. Précisions ci-dessous.
 
 ## 8. Centimes des lots
 
@@ -93,7 +93,8 @@ Règle en français : singulier pour 0 et 1, pluriel à partir de 2. Dans le cod
 
 À corriger côté joueur et commerçant :
 
-- [ ] Compteur de chances, `lib/components/app_bar_joueur_widget.dart` : affiche « 0 chances ».
+- [ ] Compteur de chances, `lib/components/app_bar_joueur_widget.dart` : affichait « 0 chances ». Corrigé et testé le
+      14/12/2026 (branche `fix/compteur-banniere-parrainage-1.1.5`), à valider sur appareil.
 - [ ] « Mes lots », `lots_joueur_page_widget.dart` : « 0 lots gagnés », « 0 retirés », « 0 expirés ».
 - [ ] Fiche jeu commerçant, `jeu_detail_commercant_page_widget.dart` : « 0 lots ».
 - [ ] Défi d'assiduité, `bonus_game_card_widget.dart` et `monthly_challenge_banner_widget.dart` : « jours » est fixe,
@@ -116,27 +117,27 @@ jours restants du défi, nombre de joueurs et de commerçants dans l'administrat
 
 ## 15. Bannière classique de parrainage sur l'accueil
 
+Règle confirmée le 14/12/2026 : la bannière n'apparaît que si le joueur n'a plus aucune partie, bonus compris, et
+qu'aucun jeu de parrainage n'est actif. Cette condition est volontaire et conservée.
+
 ### Diagnostic (14/12/2026)
 
-Le masquage du jeu n'est pas en cause. Pour les statuts `ended`, `ended_hidden`, `suspended` ou sans jeu,
-`getSharePromoState` répond `showBanner: true`, avec 0, 1 ou 5 chances (vérifié dans l'émulateur avec la configuration
-de production). Seul un jeu actif donne `false`.
+Le masquage du jeu n'est pas en cause : pour les statuts `ended`, `ended_hidden`, `suspended` ou sans jeu,
+`getSharePromoState` répond `showBanner: true` (vérifié dans l'émulateur). Seul un jeu actif donne `false`.
 
-Cause : `_buildTopDynamicZone` (`home_joueur_page_widget.dart`) n'affiche la bannière que si le joueur n'a **plus aucune
-chance**, parties bonus comprises (`if (hasRemainingPart) return SizedBox.shrink()`). Condition présente depuis mars 2026,
-identique en 1.1.4. Aucune réponse du serveur ni aucun réglage de l'Admin ne peut la contourner.
+Cause : l'application ne lisait cette réponse qu'au chargement de l'accueil. Une réponse reçue pendant un jeu actif, ou un
+échec réseau, laissait la bannière masquée une fois la dernière partie jouée.
 
-### Application : à développer
+### Application : développé, branche `fix/compteur-banniere-parrainage-1.1.5`
 
-- [ ] Retirer la condition sur les chances restantes : l'affichage dépend uniquement de `showBanner`.
-- [ ] Jeu actif : le jeu s'affiche, pas la bannière classique.
-- [ ] Aucun jeu actif (terminé, masqué, suspendu ou absent) : bannière classique affichée.
-- [ ] Jeu terminé et visible : la bannière classique et la rubrique du jeu terminé (point 13) peuvent coexister.
-- [ ] Conserver la priorité du message « Bonus parrainage actif » tant que le bonus est valide.
-- [ ] Conserver la désactivation à distance par `app_config/share_promo`, et le masquage si l'état est inconnu.
-- [ ] Adapter `test/referral_bonus_notice_test.dart`, qui vérifie la présence de l'ancienne condition.
+- [x] Réponse du serveur relue dès que la dernière partie est jouée, bonus compris.
+- [x] Réponse relue quand un jeu de parrainage démarre ou s'arrête alors que le joueur n'a plus de partie.
+- [x] Nouveaux essais après un échec réseau.
+- [x] Condition d'affichage, priorité du message « Bonus parrainage actif » et désactivation à distance inchangées.
+- [x] Tests automatiques : `test/invite_banner_refresh_test.dart`.
 
-### Tests
+### Tests sur appareil, à faire
 
-- [ ] Sur appareil, avec 0, 1 et plusieurs chances : jeu actif, terminé visible, masqué, suspendu, aucun jeu.
-- [ ] Activation puis fin d'un jeu : bascule correcte après rafraîchissement de l'accueil.
+- [ ] Jouer la dernière partie puis revenir à l'accueil : la bannière apparaît sans relancer l'application.
+- [ ] Avec des parties bonus restantes : pas de bannière.
+- [ ] Jeu actif : pas de bannière ; jeu terminé ou masqué : bannière à zéro partie.
