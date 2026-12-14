@@ -94,7 +94,8 @@ Règle en français : singulier pour 0 et 1, pluriel à partir de 2. Dans le cod
 À corriger côté joueur et commerçant :
 
 - [ ] Compteur de chances, `lib/components/app_bar_joueur_widget.dart` : affichait « 0 chances ». Corrigé et testé le
-      14/12/2026 (branche `fix/compteur-banniere-parrainage-1.1.5`), à valider sur appareil.
+      14/12/2026 (branche `fix/compteur-banniere-parrainage-1.1.5`). Validé par Pascal sous réserve de son essai sur
+      téléphone. « 2 chances », « 1 chance » et « 0 chance » vérifiés sur un téléphone Android virtuel.
 - [ ] « Mes lots », `lots_joueur_page_widget.dart` : « 0 lots gagnés », « 0 retirés », « 0 expirés ».
 - [ ] Fiche jeu commerçant, `jeu_detail_commercant_page_widget.dart` : « 0 lots ».
 - [ ] Défi d'assiduité, `bonus_game_card_widget.dart` et `monthly_challenge_banner_widget.dart` : « jours » est fixe,
@@ -136,8 +137,20 @@ Cause : l'application ne lisait cette réponse qu'au chargement de l'accueil. Un
 - [x] Condition d'affichage, priorité du message « Bonus parrainage actif » et désactivation à distance inchangées.
 - [x] Tests automatiques : `test/invite_banner_refresh_test.dart`.
 
-### Tests sur appareil, à faire
+### Essais
 
-- [ ] Jouer la dernière partie puis revenir à l'accueil : la bannière apparaît sans relancer l'application.
-- [ ] Avec des parties bonus restantes : pas de bannière.
-- [ ] Jeu actif : pas de bannière ; jeu terminé ou masqué : bannière à zéro partie.
+Correction validée par Pascal le 14/12/2026, sous réserve de son essai sur téléphone. Version de test Android prête, sur
+des données fictives locales : `C:\dev\PROXIPLAY\_recette-1.1.5\lancer-recette.ps1`.
+
+Vérifié le 14/12/2026 sur un téléphone Android virtuel, sans relancer l'application :
+
+- [x] Dernière partie jouée puis retour à l'accueil : la bannière apparaît.
+- [x] Partie bonus restante : pas de bannière ; elle apparaît une fois le bonus joué.
+- [x] À zéro partie, jeu de parrainage activé : la bannière disparaît ; jeu terminé ou masqué : elle est affichée.
+
+Essai de Pascal sur son téléphone, à faire :
+
+- [ ] Compteur : « 2 chances », « 1 chance », « 0 chance ».
+- [ ] Bannière après la dernière partie, sans relancer l'application.
+- [ ] Pas de bannière avec un bonus restant, ni pendant un jeu de parrainage actif.
+- [ ] iPhone : à vérifier avec la version de test iOS, non préparée à ce jour.
