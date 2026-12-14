@@ -26,8 +26,11 @@ Mise à jour : 14/12/2026.
       Admin en production ; application à développer. Précisions ci-dessous.
 - [ ] 14. Corriger le singulier et le pluriel du compteur de chances (« 0 chance », « 1 chance », « 2 chances ») et des
       autres compteurs de l'application. Précisions ci-dessous.
+      Compteur de chances : développé, tests automatiques et émulateur validés. Validation sur téléphone physique : en
+      attente. Autres compteurs : à faire.
 - [ ] 15. Faire réapparaître automatiquement la bannière classique de parrainage dès que le joueur n'a plus aucune partie,
       bonus compris, et qu'aucun jeu de parrainage n'est actif. Précisions ci-dessous.
+      Développé, tests automatiques et émulateur validés. Validation sur téléphone physique : en attente.
 
 ## 8. Centimes des lots
 
@@ -93,9 +96,9 @@ Règle en français : singulier pour 0 et 1, pluriel à partir de 2. Dans le cod
 
 À corriger côté joueur et commerçant :
 
-- [ ] Compteur de chances, `lib/components/app_bar_joueur_widget.dart` : affichait « 0 chances ». Corrigé et testé le
-      14/12/2026 (branche `fix/compteur-banniere-parrainage-1.1.5`). Validé par Pascal sous réserve de son essai sur
-      téléphone. « 2 chances », « 1 chance » et « 0 chance » vérifiés sur un téléphone Android virtuel.
+- [ ] Compteur de chances, `lib/components/app_bar_joueur_widget.dart` : affichait « 0 chances ». Développé, tests
+      automatiques et émulateur validés le 14/12/2026 (branche `fix/compteur-banniere-parrainage-1.1.5`). Validation sur
+      téléphone physique : en attente.
 - [ ] « Mes lots », `lots_joueur_page_widget.dart` : « 0 lots gagnés », « 0 retirés », « 0 expirés ».
 - [ ] Fiche jeu commerçant, `jeu_detail_commercant_page_widget.dart` : « 0 lots ».
 - [ ] Défi d'assiduité, `bonus_game_card_widget.dart` et `monthly_challenge_banner_widget.dart` : « jours » est fixe,
@@ -148,9 +151,9 @@ Vérifié le 14/12/2026 sur un téléphone Android virtuel, sans relancer l'appl
 - [x] Partie bonus restante : pas de bannière ; elle apparaît une fois le bonus joué.
 - [x] À zéro partie, jeu de parrainage activé : la bannière disparaît ; jeu terminé ou masqué : elle est affichée.
 
-Essai de Pascal sur son téléphone, à faire :
+Validation sur téléphone physique, en attente :
 
 - [ ] Compteur : « 2 chances », « 1 chance », « 0 chance ».
 - [ ] Bannière après la dernière partie, sans relancer l'application.
 - [ ] Pas de bannière avec un bonus restant, ni pendant un jeu de parrainage actif.
-- [ ] iPhone : à vérifier avec la version de test iOS, non préparée à ce jour.
+- [ ] iPhone : à vérifier avec la version de test iOS, non préparée à ce jour (pas de compilation iOS pour le moment).
