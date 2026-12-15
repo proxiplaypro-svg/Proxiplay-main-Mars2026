@@ -205,9 +205,12 @@ Hors application : sur le site, la souscription en ligne demande déjà l'accept
 
 ### Limites connues
 
-- [ ] Règle de création de `users/{uid}` (`isAllowedSelfUserCreate`, `firebase/firestore.rules`) : elle n'interdit pas
-      `cgv_accepted_version`, qu'un client peut donc poser en créant sa fiche (vérifié sur émulateur). L'application
-      s'y fie pour afficher l'écran. À corriger dans une PR séparée ; l'Admin lit la trace serveur, non ce champ.
+- [x] Règle de création de `users/{uid}` (`isAllowedSelfUserCreate`) : `cgv_accepted_version` et `cgv_accepted_at`
+      refusés à la création (15/12/2026). Dans la 1.1.5 (PR #4) et vers `phase1-t2b` (PR
+      proxiplaypro-svg/Proxiplay-main-Mars2026#5).
+- [ ] Déployer ces règles **depuis la PR #5 uniquement**, après comparaison avec les règles affichées dans la console
+      Firebase (seules ces deux lignes doivent différer) : `firebase deploy --only firestore:rules`. Jamais depuis la
+      1.1.5, dont les règles n'ont pas celles de `phase1-t2b`.
 - Un commerçant ouvrant l'application par un lien profond (QR de jeu) ne passe pas par l'écran de connexion : la case
   lui sera demandée au passage suivant par cet écran.
 - Les téléphones restés en 1.1.4 ou avant ne verront pas la case.
