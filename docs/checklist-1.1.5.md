@@ -135,7 +135,7 @@ Le masquage du jeu n'est pas en cause : pour les statuts `ended`, `ended_hidden`
 Cause : l'application ne lisait cette réponse qu'au chargement de l'accueil. Une réponse reçue pendant un jeu actif, ou un
 échec réseau, laissait la bannière masquée une fois la dernière partie jouée.
 
-### Application : développé, branche `fix/compteur-banniere-parrainage-1.1.5`
+### Application : développé, branche `fix/compteur-banniere-parrainage-1.1.5` (PR #6 vers la 1.1.5)
 
 - [x] Réponse du serveur relue dès que la dernière partie est jouée, bonus compris.
 - [x] Réponse relue quand un jeu de parrainage démarre ou s'arrête alors que le joueur n'a plus de partie.
@@ -178,7 +178,9 @@ Hors application : sur le site, la souscription en ligne demande déjà l'accept
 - [x] Tests automatiques (15/12/2026) : `flutter analyze` sans erreur ; tests CGV verts ; suite Flutter complète sans
       nouvel échec (les 15 échecs déjà présents sur la base restent) ; suite Functions sur émulateurs verte, hors un
       test de parrainage instable sans rapport (`referral_schedules.test.js`, vert 3 fois sur 3 relancé seul).
-- [ ] Réunir dans la 1.1.5 la PR #4 et le correctif `fix/compteur-banniere-parrainage-1.1.5` (points 14 et 15).
+- [ ] Réunir dans la 1.1.5 la PR #4 et le correctif des points 14 et 15 : PR
+      proxiplaypro-svg/Proxiplay-main-Mars2026#6 ouverte (15/12/2026). Les deux PR se combinent sans conflit (essai
+      local, tests sans nouvel échec) ; à fusionner dans n'importe quel ordre.
 
 ### Mise en production, dans cet ordre
 
