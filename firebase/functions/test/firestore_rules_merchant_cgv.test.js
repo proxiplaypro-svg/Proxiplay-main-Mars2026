@@ -55,9 +55,5 @@ test('le commerçant ne peut ni lire ni écrire merchant_cgv_acceptances/**', as
   await assertFails(testEnv.unauthenticatedContext().firestore().doc('merchant_cgv_acceptances/merchant_uid/history/2.1').get());
 });
 
-// Écart connu (non corrigé ici, firestore.rules hors périmètre) : la règle de
-// CRÉATION de users/{uid} (isAllowedSelfUserCreate) fonctionne par liste noire
-// et n'interdit pas cgv_accepted_version. Un client peut donc poser ce champ
-// en créant sa propre fiche. L'Admin s'appuie pour cette raison sur la trace
-// serveur merchant_cgv_acceptances/{uid}/history, pas sur ce champ.
-test.todo('création de users/{uid} : refuser cgv_accepted_version / cgv_accepted_at (règles à compléter)');
+// Création de users/{uid} avec ces champs : refusée, voir
+// firestore_rules_user_create_cgv.test.js.
