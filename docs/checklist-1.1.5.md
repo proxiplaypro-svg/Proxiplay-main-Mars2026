@@ -1,7 +1,7 @@
 # Checklist ProxiPlay 1.1.5
 
 Document de référence de la version 1.1.5. Une case se coche quand le point est développé, testé et validé.
-Mise à jour : 14/12/2026.
+Mise à jour : 15/12/2026.
 
 ## Vue d'ensemble
 
@@ -31,6 +31,9 @@ Mise à jour : 14/12/2026.
 - [ ] 15. Faire réapparaître automatiquement la bannière classique de parrainage dès que le joueur n'a plus aucune partie,
       bonus compris, et qu'aucun jeu de parrainage n'est actif. Précisions ci-dessous.
       Développé, tests automatiques et émulateur validés. Validation sur téléphone physique : en attente.
+- [ ] 16. Case « J'accepte les CGV » pour les commerçants : obligatoire à l'inscription pro, demandée une seule fois
+      à la connexion d'un commerçant déjà inscrit, trace côté serveur et statut dans la fiche Admin.
+      Développé, tests automatiques validés ; PR ouvertes, non fusionnées. Précisions ci-dessous.
 
 ## 8. Centimes des lots
 
@@ -157,3 +160,54 @@ Validation sur téléphone physique, en attente :
 - [ ] Bannière après la dernière partie, sans relancer l'application.
 - [ ] Pas de bannière avec un bonus restant, ni pendant un jeu de parrainage actif.
 - [ ] iPhone : à vérifier avec la version de test iOS, non préparée à ce jour (pas de compilation iOS pour le moment).
+
+## 16. CGV commerçant
+
+Texte validé de la case : « J'ai lu et j'accepte les conditions générales de vente PROXIPLAY (version 2.1, applicables
+à compter du 1er décembre 2026). » Le lien « conditions générales de vente » ouvre
+`https://www.proxiplay.fr/legal-content/sections/CGV.pdf` par simple appui.
+
+Hors application : sur le site, la souscription en ligne demande déjà l'acceptation des CGV (espace professionnel).
+
+### Développement
+
+- [x] Application et Cloud Functions (version v2) fusionnées dans la 1.1.5, sans conflit : PR
+      proxiplaypro-svg/Proxiplay-main-Mars2026#4 (branche `feat/merchant-cgv-v2-1.1.5`), à relire et fusionner.
+- [x] Admin, statut « CGV v2.1 acceptées le JJ/MM/AAAA à HH:MM » ou « CGV non acceptées » dans la fiche commerçant :
+      PR proxiplaypro-svg/proxiplay-admin#6, à relire et fusionner.
+- [x] Tests automatiques (15/12/2026) : `flutter analyze` sans erreur ; tests CGV verts ; suite Flutter complète sans
+      nouvel échec (les 15 échecs déjà présents sur la base restent) ; suite Functions sur émulateurs verte, hors un
+      test de parrainage instable sans rapport (`referral_schedules.test.js`, vert 3 fois sur 3 relancé seul).
+- [ ] Réunir dans la 1.1.5 la PR #4 et le correctif `fix/compteur-banniere-parrainage-1.1.5` (points 14 et 15).
+
+### Mise en production, dans cet ordre
+
+- [ ] Cloud Functions `recordMerchantCgvAcceptance` et `getMerchantCgvStatus` à déployer. **Jamais depuis une branche
+      qui ne contient pas `phase1-t2b`** : les fonctions de souscription V2.1 en production seraient supprimées.
+- [ ] Vérifier en production `app_config/merchant_contracts.cgv` (version, sha256, storage_path, url,
+      effective_date). Incomplet : aucune acceptation n'est enregistrée (`cgv_config_unavailable`).
+- [ ] Publier l'application 1.1.5.
+- [ ] Ouvrir l'interrupteur `app_config/merchant_cgv_gate` (`enabled: true`) : sans lui, l'écran CGV ne s'affiche
+      pas à la connexion. L'acceptation à l'inscription est enregistrée dans tous les cas.
+- [ ] Déployer l'Admin (PR #6).
+
+### Essais sur téléphone physique
+
+- [ ] Inscription pro : texte exact, case non cochée, lien ouvert par simple appui, case CGU / confidentialité
+      présente ; inscription bloquée tant que les deux cases ne sont pas cochées.
+- [ ] Inscription pro réussie : acceptation enregistrée (`source: "signup"`) ; en mode avion, inscription non
+      bloquée et acceptation renvoyée au lancement suivant.
+- [ ] Commerçant existant sans CGV, interrupteur ouvert : écran CGV au lancement ; « Continuer » grisé tant que la
+      case n'est pas cochée ; erreur réseau avec « Réessayer » ; « Se déconnecter » ; écran absent ensuite.
+- [ ] Interrupteur fermé : aucun écran CGV, accès normal.
+- [ ] Joueur : aucun changement.
+- [ ] Fiche commerçant dans l'Admin : « non acceptées », puis date et heure de Paris après acceptation.
+
+### Limites connues
+
+- [ ] Règle de création de `users/{uid}` (`isAllowedSelfUserCreate`, `firebase/firestore.rules`) : elle n'interdit pas
+      `cgv_accepted_version`, qu'un client peut donc poser en créant sa fiche (vérifié sur émulateur). L'application
+      s'y fie pour afficher l'écran. À corriger dans une PR séparée ; l'Admin lit la trace serveur, non ce champ.
+- Un commerçant ouvrant l'application par un lien profond (QR de jeu) ne passe pas par l'écran de connexion : la case
+  lui sera demandée au passage suivant par cet écran.
+- Les téléphones restés en 1.1.4 ou avant ne verront pas la case.
