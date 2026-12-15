@@ -134,8 +134,11 @@ class InscriptionPageModel extends FlutterFlowModel<InscriptionPageWidget> {
     return null;
   }
 
-  // State field(s) for CheckboxCommercant widget.
+  // State field(s) for CheckboxCommercant widget (CGU et politique de
+  // confidentialité).
   bool? checkboxCommercantValue;
+  // Case CGV commerçant (version en vigueur, enregistrée par le serveur).
+  bool? checkboxCommercantCgvValue;
   // State field(s) for merchantSignupCode widget (merchant referral program
   // only: ambassador code, later partner codes).
   FocusNode? merchantSignupCodeFocusNode;

@@ -17,12 +17,22 @@ import 'package:google_fonts/src/google_fonts_base.dart' as font_testing;
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:provider/provider.dart';
 import 'package:proxi_play/app_state.dart';
+import 'package:proxi_play/flutter_flow/flutter_flow_widgets.dart';
 import 'package:proxi_play/auth/firebase_auth/account_routing_logic.dart';
 import 'package:proxi_play/backend/schema/enums/enums.dart';
 import 'package:proxi_play/flutter_flow/flutter_flow_button_tabbar.dart';
 import 'package:proxi_play/flutter_flow/internationalization.dart';
 import 'package:proxi_play/pages/auth/inscription_page/inscription_page_widget.dart';
 import 'package:proxi_play/pages/auth/login_page/login_page_widget.dart';
+import 'package:proxi_play/pages/auth/merchant_cgv_page/merchant_cgv_page_widget.dart';
+import 'package:proxi_play/index.dart' show LegalPageWidget;
+import 'package:proxi_play/auth/firebase_auth/account_routing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'dart:async';
+import 'package:cloud_functions/cloud_functions.dart';
+import 'package:proxi_play/utils/merchant_cgv.dart';
+import 'package:url_launcher_platform_interface/link.dart';
+import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
 /// Real-behavior widget test for the merchant signup entry point (same
 /// Firebase-fake harness as test/merchant_presentation_test.dart - no
@@ -116,6 +126,37 @@ class _AuthStore extends auth_platform.FirebaseAuthPlatform {
       this;
 }
 
+class _FakeMultiFactor extends auth_platform.MultiFactorPlatform {
+  _FakeMultiFactor(super.auth);
+}
+
+/// Utilisateur connecté (non anonyme), avec les claims donnés.
+class _FakeUser extends auth_platform.UserPlatform {
+  _FakeUser(auth_platform.FirebaseAuthPlatform auth, String uid,
+      {this.claims = const <String, Object?>{}})
+      : super(
+          auth,
+          _FakeMultiFactor(auth),
+          auth_platform.InternalUserDetails(
+            userInfo: auth_platform.InternalUserInfo(
+              uid: uid,
+              email: '$uid@example.test',
+              isAnonymous: false,
+              isEmailVerified: true,
+            ),
+            providerData: const [],
+          ),
+        );
+
+  final Map<String, Object?> claims;
+
+  @override
+  Future<auth_platform.IdTokenResult> getIdTokenResult(bool forceRefresh) async =>
+      // ignore: invalid_use_of_protected_member
+      auth_platform.IdTokenResult(
+          auth_platform.InternalIdTokenResult(claims: claims));
+}
+
 class _FontManifest extends Fake implements AssetManifest {
   @override
   List<String> listAssets() => [
@@ -152,6 +193,20 @@ void ignoreKnownFontSubstitutionOverflow() {
     previousOnError?.call(details);
   };
   addTearDown(() => FlutterError.onError = previousOnError);
+}
+
+/// Navigateur factice : enregistre les URL ouvertes (url_launcher réel).
+class _FakeUrlLauncher extends UrlLauncherPlatform {
+  final opened = <String>[];
+  @override
+  LinkDelegate? get linkDelegate => null;
+  @override
+  Future<bool> canLaunch(String url) async => true;
+  @override
+  Future<bool> launchUrl(String url, LaunchOptions options) async {
+    opened.add(url);
+    return true;
+  }
 }
 
 void main() {
@@ -232,6 +287,12 @@ void main() {
               state.uri.queryParameters['role'],
             ),
           ),
+        ),
+        // Page des mentions légales remplacée par un témoin.
+        GoRoute(
+          path: '/legalPage',
+          name: LegalPageWidget.routeName,
+          builder: (_, __) => const Text('legal-page-stub'),
         ),
       ]);
 
@@ -401,5 +462,313 @@ void main() {
     expect(FFAppState().pendingReferralCode, 'TYPEDCODE');
   });
 
-}
+  group('resolveAuthenticatedHome et CGV commerçant', () {
+    const uid = 'routing_uid';
+    late int loads;
+    late List<String> flushed;
 
+    void signIn(Map<String, dynamic> doc, {Map<String, Object?> claims = const {}}) {
+      store.data['users/$uid'] = {'uid': uid, ...doc};
+      auth.currentUser = _FakeUser(auth, uid, claims: claims);
+      // Pas de rappel de complétion de profil : seul l'effet CGV est observé.
+      FFAppState().dismissProfileCompletionPromptForUid(uid);
+    }
+
+    Future<AuthenticatedHomeResolution> resolve(MerchantCgvStatus status,
+        {Duration delay = Duration.zero}) {
+      return resolveAuthenticatedHome(
+        source: 'test',
+        allowRepair: false,
+        merchantCgvStatusLoader: () async {
+          loads++;
+          await Future<void>.delayed(delay);
+          return status;
+        },
+        merchantCgvPendingFlusher: (value) async => flushed.add(value),
+      );
+    }
+
+    setUp(() {
+      loads = 0;
+      flushed = [];
+    });
+
+    const open = MerchantCgvStatus(gateEnabled: true, currentVersion: '2.1');
+    const closed = MerchantCgvStatus(gateEnabled: false, currentVersion: '2.1');
+
+    test('commerçant validé, écran fermé : espace commerçant, renvoi en attente déclenché', () async {
+      signIn({'user_role': 'commercant', 'account_status': 'approved'});
+      final resolution = await resolve(closed);
+      expect(resolution.target, AuthenticatedHomeTarget.commercantHome);
+      expect(loads, 1);
+      expect(flushed, [uid]);
+    });
+
+    test('commerçant sans acceptation, écran ouvert : écran CGV', () async {
+      signIn({'user_role': 'commercant', 'account_status': 'approved'});
+      expect((await resolve(open)).target, AuthenticatedHomeTarget.merchantCgvRequired);
+    });
+
+    test('commerçant ayant accepté la version en vigueur : espace commerçant', () async {
+      signIn({
+        'user_role': 'commercant',
+        'account_status': 'approved',
+        'cgv_accepted_version': '2.1',
+      });
+      expect((await resolve(open)).target, AuthenticatedHomeTarget.commercantHome);
+    });
+
+    test('commerçant ayant accepté une autre version : écran CGV', () async {
+      signIn({
+        'user_role': 'commercant',
+        'account_status': 'pendingValidation',
+        'cgv_accepted_version': '2.0',
+      });
+      expect((await resolve(open)).target, AuthenticatedHomeTarget.merchantCgvRequired);
+    });
+
+    test('rôle par un autre champ (userRole) : traité comme commerçant, comme côté serveur', () async {
+      signIn({'userRole': 'commercant', 'account_status': 'approved'});
+      expect((await resolve(open)).target, AuthenticatedHomeTarget.merchantCgvRequired);
+    });
+
+    test('claim commerçant sur une fiche joueur : pas de CGV (les claims ne décident pas)', () async {
+      signIn({'user_role': 'joueur'}, claims: {'user_role': 'commercant'});
+      final resolution = await resolve(open);
+      expect(resolution.target, isNot(AuthenticatedHomeTarget.merchantCgvRequired));
+      expect(loads, 0);
+      expect(flushed, isEmpty);
+    });
+
+    test('joueur : aucun appel, aucun renvoi', () async {
+      signIn({'user_role': 'joueur'});
+      await resolve(open);
+      expect(loads, 0);
+      expect(flushed, isEmpty);
+    });
+
+    test('le renvoi en attente n\'est pas attendu par le routage', () async {
+      signIn({'user_role': 'commercant', 'account_status': 'approved'});
+      final never = Completer<void>();
+      final resolution = await resolveAuthenticatedHome(
+        source: 'test',
+        allowRepair: false,
+        merchantCgvStatusLoader: () async => closed,
+        merchantCgvPendingFlusher: (_) => never.future,
+      );
+      expect(resolution.target, AuthenticatedHomeTarget.commercantHome);
+    });
+
+    test('chargeur par défaut, aucun état en cache : aucun délai, écran fermé', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      signIn({'user_role': 'commercant', 'account_status': 'approved'});
+      final watch = Stopwatch()..start();
+      final resolution = await resolveAuthenticatedHome(
+        source: 'test',
+        allowRepair: false,
+        merchantCgvPendingFlusher: (_) async {},
+      );
+      expect(resolution.target, AuthenticatedHomeTarget.commercantHome);
+      expect(watch.elapsed, lessThan(const Duration(seconds: 1)));
+    });
+  });
+
+  group('CGV commerçant', () {
+    Future<void> openMerchantForm(WidgetTester tester) async {
+      await pump(tester, buildRouter());
+      await tester.tap(find.text(' Inscription'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Professionnel'));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('inscription pro : case CGU / confidentialité et case CGV, textes exacts, non cochées',
+        (tester) async {
+      await openMerchantForm(tester);
+      final legal = find.byType(MerchantLegalTermsCheckbox);
+      expect(legal, findsOneWidget);
+      expect(tester.widget<MerchantLegalTermsCheckbox>(legal).value, isFalse);
+      final legalText =
+          tester.widget<Text>(find.byKey(const ValueKey('merchant_legal_terms_text')));
+      expect(legalText.textSpan!.toPlainText(), kMerchantLegalTermsText);
+
+      final box = find.byType(MerchantCgvCheckbox);
+      expect(box, findsOneWidget);
+      expect(tester.widget<MerchantCgvCheckbox>(box).value, isFalse);
+      final text = tester.widget<Text>(find.byKey(const ValueKey('merchant_cgv_text')));
+      expect(text.textSpan!.toPlainText(), kMerchantCgvCheckboxText);
+    });
+
+    Future<void> tapSignup(WidgetTester tester) async {
+      final button = find.text('Inscription');
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pump();
+    }
+
+    testWidgets('inscription pro : aucune case cochée => bloquée sur les CGU', (tester) async {
+      await openMerchantForm(tester);
+      await tapSignup(tester);
+      expect(
+          find.text(
+              'Veuillez accepter les conditions générales d\'utilisation et la politique de confidentialité pour continuer.'),
+          findsOneWidget);
+      expect(auth.currentUser, isNull, reason: 'aucun compte créé');
+    });
+
+    testWidgets('inscription pro : CGU cochées, CGV non cochées => bloquée sur les CGV', (tester) async {
+      await openMerchantForm(tester);
+      await tester.ensureVisible(find.byType(MerchantLegalTermsCheckbox));
+      await tester.tap(find.byKey(const ValueKey('merchant_legal_terms_checkbox')));
+      await tester.pump();
+      await tapSignup(tester);
+      expect(find.text('Veuillez accepter les conditions générales de vente pour continuer.'),
+          findsOneWidget);
+      expect(auth.currentUser, isNull, reason: 'aucun compte créé');
+    });
+
+    testWidgets('inscription pro : le lien CGU ouvre LegalPage par simple appui', (tester) async {
+      await openMerchantForm(tester);
+      await tester.ensureVisible(find.byType(MerchantLegalTermsCheckbox));
+      await tester.tapOnText(find.textRange.ofSubstring(kMerchantCguLinkText));
+      await tester.pumpAndSettle();
+      expect(find.text('legal-page-stub'), findsOneWidget);
+    });
+
+    testWidgets('inscription pro : le lien politique de confidentialité ouvre LegalPage', (tester) async {
+      await openMerchantForm(tester);
+      await tester.ensureVisible(find.byType(MerchantLegalTermsCheckbox));
+      await tester.tapOnText(find.textRange.ofSubstring(kMerchantPrivacyLinkText));
+      await tester.pumpAndSettle();
+      expect(find.text('legal-page-stub'), findsOneWidget);
+    });
+
+    testWidgets('inscription pro : le lien CGV s\'ouvre par simple appui', (tester) async {
+      final previous = UrlLauncherPlatform.instance;
+      final launcher = _FakeUrlLauncher();
+      UrlLauncherPlatform.instance = launcher;
+      addTearDown(() => UrlLauncherPlatform.instance = previous);
+      await openMerchantForm(tester);
+      final link = find.textRange.ofSubstring(kMerchantCgvLinkText);
+      await tester.ensureVisible(find.byType(MerchantCgvCheckbox));
+      await tester.tapOnText(link);
+      await tester.pumpAndSettle();
+      expect(launcher.opened, [kMerchantCgvUrl]);
+      expect(tester.widget<MerchantCgvCheckbox>(find.byType(MerchantCgvCheckbox)).value, isFalse,
+          reason: 'ouvrir le lien ne coche pas la case');
+    });
+
+    Future<void> pumpCgvPage(WidgetTester tester, MerchantCgvPageWidget page) async {
+      final router = GoRouter(routes: [
+        GoRoute(path: '/', builder: (_, __) => page),
+        GoRoute(path: '/loginPage', builder: (_, __) => const Text('login')),
+      ]);
+      ignoreKnownFontSubstitutionOverflow();
+      tester.view.physicalSize = const Size(390, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(router.dispose);
+      await tester.pumpWidget(ChangeNotifierProvider<FFAppState>.value(
+        value: FFAppState(),
+        child: MaterialApp.router(
+          routerConfig: router,
+          localizationsDelegates: const [
+            FFLocalizationsDelegate(),
+            FallbackMaterialLocalizationDelegate(),
+            FallbackCupertinoLocalizationDelegate(),
+          ],
+          supportedLocales: const [Locale('fr')],
+          locale: const Locale('fr'),
+          theme: ThemeData(fontFamily: 'TestSans'),
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    bool continueEnabled(WidgetTester tester) => tester
+            .widget<FFButtonWidget>(find.byKey(const ValueKey('merchant_cgv_continue')))
+            .onPressed !=
+        null;
+
+    testWidgets('écran CGV : « Continuer » désactivé tant que la case n\'est pas cochée',
+        (tester) async {
+      var recorded = 0;
+      var routed = 0;
+      await pumpCgvPage(
+          tester,
+          MerchantCgvPageWidget(
+            recordAcceptance: () async => recorded++,
+            afterAccepted: (_) async => routed++,
+          ));
+      expect(find.text('Conditions générales de vente'), findsOneWidget);
+      expect(find.text('Se déconnecter'), findsOneWidget);
+      expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isFalse);
+      expect(continueEnabled(tester), isFalse);
+      await tester.tap(find.text('Continuer'));
+      await tester.pumpAndSettle();
+      expect(recorded, 0);
+      await tester.tap(find.byType(Checkbox));
+      await tester.pumpAndSettle();
+      expect(continueEnabled(tester), isTrue);
+      await tester.tap(find.text('Continuer'));
+      await tester.pumpAndSettle();
+      expect(recorded, 1);
+      expect(routed, 1);
+    });
+
+    testWidgets('écran CGV : en cas d\'erreur, message et « Réessayer »', (tester) async {
+      var attempts = 0;
+      var routed = 0;
+      await pumpCgvPage(
+          tester,
+          MerchantCgvPageWidget(
+            recordAcceptance: () async {
+              attempts++;
+              if (attempts == 1) throw Exception('network');
+            },
+            afterAccepted: (_) async => routed++,
+          ));
+      await tester.tap(find.byType(Checkbox));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Continuer'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('merchant_cgv_error')), findsOneWidget);
+      expect(find.text('Réessayer'), findsOneWidget);
+      expect(routed, 0);
+      await tester.tap(find.text('Réessayer'));
+      await tester.pumpAndSettle();
+      expect(attempts, 2);
+      expect(routed, 1);
+      expect(find.byKey(const ValueKey('merchant_cgv_error')), findsNothing);
+    });
+
+    for (final entry in <String, Object>{
+      'fonction indisponible':
+          FirebaseFunctionsException(code: 'not-found', message: 'NOT_FOUND'),
+      'accès refusé':
+          FirebaseFunctionsException(code: 'permission-denied', message: 'denied'),
+      'réseau': Exception('network'),
+      'version des CGV différente': FirebaseFunctionsException(
+          code: 'failed-precondition',
+          message: 'mismatch',
+          details: {'reason': 'cgv_version_mismatch', 'currentVersion': '2.2'}),
+    }.entries) {
+      testWidgets('écran CGV : message propre à l\'erreur « ${entry.key} »', (tester) async {
+        await pumpCgvPage(
+            tester,
+            MerchantCgvPageWidget(
+              recordAcceptance: () async => throw entry.value,
+              afterAccepted: (_) async {},
+            ));
+        await tester.tap(find.byType(Checkbox));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Continuer'));
+        await tester.pumpAndSettle();
+        final shown = tester.widget<Text>(find.byKey(const ValueKey('merchant_cgv_error'))).data;
+        expect(shown, merchantCgvErrorMessage(classifyMerchantCgvError(entry.value)));
+      });
+    }
+  });
+
+}

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 
@@ -6,6 +8,9 @@ import '/app_state.dart';
 import '/backend/backend.dart';
 import '/backend/schema/enums/enums.dart';
 import '/auth/user_profile/user_profile_completion.dart';
+import '/utils/merchant_cgv.dart' show MerchantCgvStatusLoader;
+import '/utils/merchant_cgv_background.dart'
+    show flushPendingMerchantCgvAcceptance, loadMerchantCgvStatusForRouting;
 import 'account_routing_logic.dart';
 export 'account_routing_logic.dart' show AuthenticatedHomeTarget;
 
@@ -16,6 +21,7 @@ const _kHomeAdminRouteName = 'HomeAdminPage';
 const _kInscriptionInformationsRouteName = 'InscriptionInformationsPage';
 const _kWaitingValidationRouteName = 'WaitingValidationPage';
 const _kRejetInscriptionRouteName = 'rejetInscriptionPage';
+const _kMerchantCgvRouteName = 'MerchantCgvPage';
 
 class AuthenticatedHomeResolution {
   const AuthenticatedHomeResolution({
@@ -66,6 +72,8 @@ class AuthenticatedHomeResolution {
         return _kWaitingValidationRouteName;
       case AuthenticatedHomeTarget.rejected:
         return _kRejetInscriptionRouteName;
+      case AuthenticatedHomeTarget.merchantCgvRequired:
+        return _kMerchantCgvRouteName;
       case AuthenticatedHomeTarget.login:
       case AuthenticatedHomeTarget.routingIssue:
         return _kLoginRouteName;
@@ -303,6 +311,8 @@ Future<AuthenticatedHomeResolution> resolveAuthenticatedHome({
   String source = 'unknown',
   bool preferServer = false,
   bool allowRepair = true,
+  MerchantCgvStatusLoader? merchantCgvStatusLoader,
+  Future<void> Function(String uid)? merchantCgvPendingFlusher,
 }) async {
   final firebaseUser = FirebaseAuth.instance.currentUser;
   if (isGuestOrAnonymous) {
@@ -406,6 +416,33 @@ Future<AuthenticatedHomeResolution> resolveAuthenticatedHome({
     playerSignals: playerSignals,
     accountStatus: accountStatus,
   );
+  // CGV commerçant : une acceptation cochée à l'inscription mais pas
+  // enregistrée est renvoyée en arrière-plan, sans être attendue.
+  if (effectiveRole == Roles.commercant) {
+    unawaited((merchantCgvPendingFlusher ?? flushPendingMerchantCgvAcceptance)(
+            firebaseUser.uid)
+        .catchError((Object error) {
+      debugPrint('[AccountRouting][$source] cgv_pending_flush_failed '
+          '${error.runtimeType}');
+    }));
+  }
+  // CGV commerçant : prioritaire sur l'espace commerçant, l'attente de
+  // validation, le refus et le rappel de completion de profil ci-dessous.
+  // L'état de l'écran vient du cache local (MerchantCgvStatusProvider) :
+  // aucun délai si l'écran est fermé ou inconnu, 2 s au plus sinon ; toute
+  // erreur = écran fermé.
+  if (merchantCgvRequirementMayApply(
+      target: target, effectiveRole: effectiveRole)) {
+    final cgvStatus = await (merchantCgvStatusLoader ??
+        loadMerchantCgvStatusForRouting)();
+    target = applyMerchantCgvRequirement(
+      target: target,
+      effectiveRole: effectiveRole,
+      cgvAcceptedVersion: _trimmedString(data['cgv_accepted_version']),
+      gateEnabled: cgvStatus.gateEnabled,
+      currentVersion: cgvStatus.currentVersion,
+    );
+  }
 
   // Point d'entree unique pour le rappel de completion de profil, quel que
   // soit le provider (email, Google, Apple, ...) : avant, seul le chemin de
@@ -480,6 +517,24 @@ Future<AuthenticatedHomeResolution> resolveAuthenticatedHome({
     resolution = AuthenticatedHomeResolution(
       target: AuthenticatedHomeTarget.routingIssue,
       reason: rawRole.isEmpty ? 'role_missing' : 'role_invalid',
+      uid: firebaseUser.uid,
+      rawRole: rawRole,
+      normalizedRole: effectiveRole,
+      claimRole: claimRole,
+      claimsSummary: summarizeClaims(claims),
+      hasEnseigne: hasEnseigne,
+      playerSignals: playerSignals,
+      merchantSignals: merchantSignals,
+      accountStatus: accountStatus,
+      documentExists: true,
+      usedRepair: usedRepair,
+      cachedRole: cachedRole,
+      rawRoleSources: roleSources,
+    );
+  } else if (target == AuthenticatedHomeTarget.merchantCgvRequired) {
+    resolution = AuthenticatedHomeResolution(
+      target: target,
+      reason: 'merchant_cgv_required',
       uid: firebaseUser.uid,
       rawRole: rawRole,
       normalizedRole: effectiveRole,
