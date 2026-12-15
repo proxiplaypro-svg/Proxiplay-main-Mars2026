@@ -278,6 +278,11 @@ service cloud.firestore {
       return isSelf(userId) &&
         request.resource.data.uid == request.auth.uid &&
         !('marketing_consent' in request.resource.data) &&
+        // Acceptation des CGV commercant : ecrite uniquement par la callable
+        // recordMerchantCgvAcceptance (SDK Admin). Sans cette ligne, un
+        // client pouvait se declarer acceptant en creant sa propre fiche.
+        !('cgv_accepted_version' in request.resource.data) &&
+        !('cgv_accepted_at' in request.resource.data) &&
         (!('userRole' in request.resource.data) ||
           request.resource.data.userRole in ['joueur', 'commercant']) &&
         (
