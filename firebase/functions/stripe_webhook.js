@@ -38,6 +38,9 @@ const {markReferralEligibleOnFirstPayment, cancelReferralIfNotYetPaid} =
 const {kOpenSubscriptionStatuses, stripeEntitlement} = require("./merchant_billing_access");
 const {kGraceStatuses, graceUntilMs, computePublicationAccess} = require("./merchant_publication_access");
 const {expectedLivemode, isStripeSandbox, isForeignModeMirror, foreignModeResetFields} = require("./stripe_mode");
+// Phase 1, tranche 2a (lot 1.8) : abonnements souscrits par contrat (un par
+// enseigne, metadata.contractId), traites a part ; jamais dans le miroir V1.
+const contractBilling = require("./merchant_contract_billing");
 
 const kFunctionsRegion = "us-central1";
 const kMerchantSubscriptionsCollection = "merchant_subscriptions";
@@ -132,11 +135,15 @@ async function resolveMerchantForSubscription(db, stripe, subscription) {
  * impayee (debut de la periode non reglee) et n'est jamais repousse ; il
  * disparait des que Stripe confirme la regularisation (statut actif).
  */
-function graceFields(subscription, current, periodStartSeconds) {
+function graceFields(subscription, current, periodStartSeconds, observedAtMs = Date.now()) {
   if (kGraceStatuses.includes(subscription.status)) {
     const sameSubscription = current.stripe_subscription_id === subscription.id;
     const existingMs = sameSubscription ? current.grace_until?.toMillis?.() ?? null : null;
-    const dueMs = typeof periodStartSeconds === "number" ? periodStartSeconds * 1000 : Date.now();
+    // CGV V2.1 art. 11 : 15 jours a compter de la notification de l'echec.
+    // Point de depart = premiere constatation par ProxiPlay (jamais avant
+    // l'echeance impayee), fige ensuite : une relance ne le repousse pas.
+    const periodStartMs = typeof periodStartSeconds === "number" ? periodStartSeconds * 1000 : observedAtMs;
+    const dueMs = Math.max(periodStartMs, observedAtMs);
     const untilMs = graceUntilMs(existingMs, dueMs);
     return {
       grace_until: admin.firestore.Timestamp.fromMillis(untilMs),
@@ -157,11 +164,11 @@ function mirrorFields(db, merchantUserId, subscription, current, fetchedAtMs, ev
   // production.
   const sandbox = isStripeSandbox() && !livemode;
   const publication = computePublicationAccess({
-    ...current, ...graceFields(subscription, current, periodStart), subscription_status: subscription.status,
+    ...current, ...graceFields(subscription, current, periodStart, fetchedAtMs), subscription_status: subscription.status,
     stripe_livemode: livemode, stripe_sandbox: sandbox,
   });
   return {
-    ...graceFields(subscription, current, periodStart),
+    ...graceFields(subscription, current, periodStart, fetchedAtMs),
     // Statut explicite au moment de la synchronisation (le calcul fait foi a
     // chaque lecture : la grace expire avec le temps, sans evenement Stripe).
     publication_access_status: publication.status,
@@ -211,6 +218,10 @@ async function syncSubscriptionFromStripe(db, subscriptionId, eventId) {
   if (subscription.livemode !== expectedLivemode()) {
     console.error("[STRIPE_WEBHOOK] abonnement d'un autre mode ignore", {subscriptionId, livemode: subscription.livemode});
     return {outcome: "ignored_livemode_mismatch", tracked: false};
+  }
+  // Abonnement de contrat (relu chez Stripe) : jamais ecrit dans le miroir V1.
+  if (subscription.metadata?.contractId) {
+    return {outcome: "contract_subscription", tracked: false, contractSubscription: subscription};
   }
 
   const resolved = await resolveMerchantForSubscription(db, stripe, subscription);
@@ -300,6 +311,7 @@ async function handleInvoicePaid(db, event) {
   const subscriptionId = invoiceSubscriptionId(invoice);
   if (!subscriptionId) return {outcome: "ignored_no_subscription"};
   const sync = await syncSubscriptionFromStripe(db, subscriptionId, event.id);
+  if (sync.contractSubscription) return contractBilling.onInvoicePaid(db, idOf(invoice), sync.contractSubscription, event.id);
   if (!sync.tracked) return sync;
   const {merchantUserId} = sync;
 
@@ -335,11 +347,27 @@ async function handleInvoicePaid(db, event) {
   return {outcome: invoice.billing_reason === "subscription_cycle" ? "renewal_paid" : "payment_confirmed", merchantUserId};
 }
 
+/** Authentification bancaire requise : contrats V2.1, alerte admin (V1 inchange). */
+async function handleInvoicePaymentActionRequired(db, event) {
+  const invoice = event.data.object;
+  const subscriptionId = invoiceSubscriptionId(invoice);
+  if (!subscriptionId) return {outcome: "ignored_no_subscription"};
+  const sync = await syncSubscriptionFromStripe(db, subscriptionId, event.id);
+  if (sync.contractSubscription) {
+    return contractBilling.onInvoicePaymentActionRequired(db, invoice, sync.contractSubscription, event.id);
+  }
+  // Abonnement V1 : comportement inchange (Stripe gere l'e-mail au client).
+  return {outcome: "ignored_v1_action_required", merchantUserId: sync.merchantUserId || null};
+}
+
 async function handleInvoicePaymentFailed(db, event) {
   const invoice = event.data.object;
   const subscriptionId = invoiceSubscriptionId(invoice);
   if (!subscriptionId) return {outcome: "ignored_no_subscription"};
   const sync = await syncSubscriptionFromStripe(db, subscriptionId, event.id);
+  if (sync.contractSubscription) {
+    return contractBilling.onInvoicePaymentFailed(db, idOf(invoice), sync.contractSubscription, event.id);
+  }
   if (!sync.tracked) return sync;
   // Aucune donnee bancaire : uniquement date, compteur de tentatives et
   // prochaine relance Stripe.
@@ -358,6 +386,7 @@ async function handleInvoicePaymentFailed(db, event) {
 async function handleSubscriptionEvent(db, event) {
   const subscription = event.data.object;
   const sync = await syncSubscriptionFromStripe(db, subscription.id, event.id);
+  if (sync.contractSubscription) return contractBilling.syncContractSubscription(db, sync.contractSubscription, event.id);
   if (sync.tracked && event.type === "customer.subscription.deleted" &&
       sync.subscription?.status === "canceled") {
     await cancelReferralIfNotYetPaid(db, sync.merchantUserId, "subscription_cancelled");
@@ -371,6 +400,7 @@ async function handleCheckoutSessionCompleted(db, event) {
   const subscriptionId = idOf(session.subscription);
   if (!subscriptionId) return {outcome: "ignored_no_subscription"};
   const sync = await syncSubscriptionFromStripe(db, subscriptionId, event.id);
+  if (sync.contractSubscription) return contractBilling.onCheckoutCompleted(db, idOf(session), sync.contractSubscription, event.id);
   const expected = session.client_reference_id || session.metadata?.merchantUserId || null;
   if (sync.merchantUserId && expected && sync.merchantUserId !== expected) {
     console.warn("[STRIPE_WEBHOOK] session et abonnement rattaches a deux comptes", {sessionId: session.id});
@@ -380,6 +410,9 @@ async function handleCheckoutSessionCompleted(db, event) {
 
 async function handleCheckoutSessionExpired(db, event) {
   const session = event.data.object;
+  // Session de contrat : rien a ecrire dans le miroir V1 ; la session suivante
+  // sera recreee au clic (lot 1.7).
+  if (session.metadata?.contractId) return {outcome: "contract_checkout_expired", contractId: session.metadata.contractId};
   const merchantUserId = session.client_reference_id || session.metadata?.merchantUserId;
   if (!merchantUserId) return {outcome: "ignored_unknown_merchant"};
   const ref = db.collection(kMerchantSubscriptionsCollection).doc(merchantUserId);
@@ -394,19 +427,37 @@ async function handleCheckoutSessionExpired(db, event) {
 }
 
 async function merchantUserIdFromCharge(db, charge) {
-  const invoiceId = idOf(charge.invoice);
-  if (!invoiceId) return null;
+  return (await chargeOwner(db, charge)).merchantUserId;
+}
+
+// Abonnement et commercant d'une charge (un seul jeu d'appels Stripe).
+async function chargeOwner(db, charge) {
   const stripe = stripeClientModule.getStripeClient();
+  // Charge.invoice est retire des evenements depuis 2025-03-31.basil (endpoint
+  // LIVE en 2026-10-28.endive) : sans ce champ, la charge est relue avec la
+  // version d'API epinglee du client (2024-06-20), qui l'expose encore.
+  // A revoir si kStripeApiVersion est un jour monte en basil ou plus
+  // (passer alors par invoice_payments). Relue des que invoice est absent,
+  // null ou vide : on ne se fie jamais a l'absence de facture du payload.
+  const fullCharge = charge && idOf(charge.invoice) ?
+    charge : await stripe.charges.retrieve(idOf(charge));
+  const invoiceId = idOf(fullCharge?.invoice);
+  if (!invoiceId) return {merchantUserId: null, subscription: null};
   const invoice = await stripe.invoices.retrieve(invoiceId);
   const subscriptionId = invoiceSubscriptionId(invoice || {});
-  if (!subscriptionId) return null;
+  if (!subscriptionId) return {merchantUserId: null, subscription: null};
   const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+  if (subscription?.metadata?.contractId) return {merchantUserId: null, subscription, chargeId: idOf(fullCharge)};
   const resolved = await resolveMerchantForSubscription(db, stripe, subscription);
-  return resolved.merchantUserId || null;
+  return {merchantUserId: resolved.merchantUserId || null, subscription};
 }
 
 async function handleChargeRefunded(db, event) {
-  const merchantUserId = await merchantUserIdFromCharge(db, event.data.object);
+  const owner = await chargeOwner(db, event.data.object);
+  if (owner.subscription?.metadata?.contractId) {
+    return contractBilling.onChargeEvent(db, event.type, owner.subscription, owner.chargeId || idOf(event.data.object));
+  }
+  const merchantUserId = owner.merchantUserId;
   if (!merchantUserId) return {outcome: "ignored_unknown_merchant"};
   await cancelReferralIfNotYetPaid(db, merchantUserId, "refunded");
   return {outcome: "refund_recorded", merchantUserId};
@@ -415,13 +466,41 @@ async function handleChargeRefunded(db, event) {
 async function handleChargeDisputeCreated(db, event) {
   const dispute = event.data.object;
   const charge = await stripeClientModule.getStripeClient().charges.retrieve(idOf(dispute.charge));
-  const merchantUserId = await merchantUserIdFromCharge(db, charge);
+  const owner = await chargeOwner(db, charge);
+  if (owner.subscription?.metadata?.contractId) {
+    return contractBilling.onChargeEvent(db, event.type, owner.subscription, idOf(charge));
+  }
+  const merchantUserId = owner.merchantUserId;
   if (!merchantUserId) return {outcome: "ignored_unknown_merchant"};
   await cancelReferralIfNotYetPaid(db, merchantUserId, "dispute");
   return {outcome: "dispute_recorded", merchantUserId};
 }
 
+// Issues d'un evenement qu'on ne sait pas rattacher : trace et alerte admin
+// au lieu d'etre ignore (decision du 2026-11-20).
+const kUnmatchedOutcomes = new Set([
+  "unmatched_contract_payment", // paiement de contrat sans action sur l'argent
+  "contract_unknown", // abonnement de contrat dont le contrat n'existe pas
+  "ignored_enseigne_mismatch", // abonnement de contrat sur une autre enseigne
+  "ignored_unknown_merchant", // aucun commercant ni contrat (charge, litige, session, abonnement)
+  "ignored_no_subscription", // facture ou session sans abonnement
+  "ignored_not_subscription", // session Checkout hors abonnement
+  "ignored_subscription_not_found", // abonnement introuvable chez Stripe
+  "ignored_customer_shared", // client Stripe partage par plusieurs comptes
+  "ignored_merchant_conflict", // client et metadonnees designent deux comptes
+  "ignored_customer_mismatch", // client different de celui du miroir
+  "ignored_livemode_mismatch", // objet relu dans l'autre mode
+]);
+
 async function dispatchEvent(db, event) {
+  const result = await routeEvent(db, event);
+  if (result && kUnmatchedOutcomes.has(result.outcome)) {
+    await contractBilling.recordUnmatchedEvent(db, event, result);
+  }
+  return result;
+}
+
+async function routeEvent(db, event) {
   switch (event.type) {
     case "checkout.session.completed":
       return handleCheckoutSessionCompleted(db, event);
@@ -437,6 +516,8 @@ async function dispatchEvent(db, event) {
       return handleInvoicePaid(db, event);
     case "invoice.payment_failed":
       return handleInvoicePaymentFailed(db, event);
+    case "invoice.payment_action_required":
+      return handleInvoicePaymentActionRequired(db, event);
     case "charge.refunded":
       return handleChargeRefunded(db, event);
     case "charge.dispute.created":
@@ -486,6 +567,8 @@ async function stripeWebhookHandler(req, res) {
     // Evenement de l'autre mode (endpoint ou secret mal configure) : trace,
     // jamais applique, jamais rejoue.
     console.error("[STRIPE_WEBHOOK] evenement d'un autre mode ignore", {eventId: event.id, livemode: event.livemode});
+    await contractBilling.recordUnmatchedEvent(db, event, {outcome: "ignored_event_livemode_mismatch"})
+      .catch((err) => console.error("[STRIPE_WEBHOOK] trace non ecrite", err.message));
     await markEvent(db, event.id, "done", {outcome: "ignored_livemode_mismatch"});
     res.status(200).send("Mode ignore.");
     return;

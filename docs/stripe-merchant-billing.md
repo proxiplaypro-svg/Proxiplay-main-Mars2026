@@ -6,9 +6,10 @@ clair dans Git.
 
 **Modèle de facturation : un paiement par compte commerçant**, pas par
 enseigne. Un commerçant possédant plusieurs enseignes paie un seul
-abonnement annuel qui couvre toutes ses enseignes. Un **tarif négocié** peut
-toujours être fixé depuis l'Admin (page *Abonnements commerçants*) : il
-remplace alors le catalogue pour ce compte.
+abonnement annuel qui couvre toutes ses enseignes (modèle remplacé en
+phase 1 par un abonnement par enseigne, CGV V2.1 art. 3). **Aucun tarif
+négocié** : catalogue uniquement, remises par code de première année
+(phase 0, lot 0.10).
 
 **Où se passe le paiement** : sur le site, page
 `https://www.proxiplay.fr/espace-commercant/` (dépôt `proxiplay-website`,
@@ -283,7 +284,7 @@ Statuts explicites (`computePublicationAccess`, miroir exact dans
 | `active` | oui | abonnement Stripe actif (y compris résiliation programmée : effet à la fin de la période payée) |
 | `legacy` | oui | droit commercial existant, posé par le script de transition, jamais retiré automatiquement |
 | `manual` | oui | activation manuelle Admin (`manual_access`, éventuellement datée) |
-| `grace` | oui | renouvellement impayé, **14 jours** depuis l'échéance impayée (`MERCHANT_BILLING_GRACE_DAYS`) |
+| `grace` | oui | renouvellement impayé, **15 jours** depuis la constatation de l'échec (CGV V2.1 art. 11 ; `MERCHANT_BILLING_GRACE_DAYS` ne peut que l'allonger) |
 | `suspended` | non | délai de grâce dépassé — jeux, comptes, historiques conservés |
 | `ended` | non | abonnement terminé |
 | `pending_payment` | non | premier paiement non abouti |
