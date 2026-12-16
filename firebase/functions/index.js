@@ -28,6 +28,44 @@ exports.createMerchantBillingPortalSession =
   require('./merchant_billing_portal').createMerchantBillingPortalSession;
 exports.listMerchantInvoices = require('./merchant_billing_portal').listMerchantInvoices;
 exports.getMerchantBillingAccount = require('./merchant_billing_account').getMerchantBillingAccount;
+// Phase 1, tranche 1 : demandes de souscription (CGV V2.1), derriere
+// l'interrupteur app_config/merchant_contracts.enabled (false par defaut).
+exports.getMyMerchantContracts = require('./merchant_contracts_account').getMyMerchantContracts;
+exports.previewMerchantContract = require('./merchant_contracts_request').previewMerchantContract;
+exports.submitMerchantSubscriptionRequest =
+  require('./merchant_contracts_request').submitMerchantSubscriptionRequest;
+exports.adminUpsertPromoCode = require('./merchant_contracts_request').adminUpsertPromoCode;
+exports.reportMerchantVisit = require('./merchant_contract_origin').reportMerchantVisit;
+exports.adminUpsertSalesRep = require('./merchant_contract_origin').adminUpsertSalesRep;
+exports.adminCreateRepLink = require('./merchant_contract_origin').adminCreateRepLink;
+exports.adminRecordMerchantContractChecks =
+  require('./merchant_contract_review').adminRecordMerchantContractChecks;
+exports.adminRefuseMerchantContract = require('./merchant_contract_review').adminRefuseMerchantContract;
+exports.adminFindSimilarEnseignes = require('./merchant_contract_review').adminFindSimilarEnseignes;
+exports.merchantContractAlerts = require('./merchant_contract_alerts').merchantContractAlerts;
+exports.adminConfirmMerchantContract = require('./merchant_contract_confirm').adminConfirmMerchantContract;
+exports.adminUpdateMerchantContractsConfig =
+  require('./merchant_contracts_config').adminUpdateMerchantContractsConfig;
+// Tranche 2a, lot 1.6 : invitation a payer, lien de 15 jours, file de reprise.
+exports.getPaymentInvitation = require('./merchant_contract_payment').getPaymentInvitation;
+exports.adminSendPaymentInvitation = require('./merchant_contract_payment').adminSendPaymentInvitation;
+exports.merchantMailOutbox = require('./merchant_contract_outbox').merchantMailOutbox;
+exports.adminRetryMailOutbox = require('./merchant_contract_outbox').adminRetryMailOutbox;
+exports.adminAbandonMailOutbox = require('./merchant_contract_outbox').adminAbandonMailOutbox;
+exports.adminResolveAlert = require('./merchant_contract_outbox').adminResolveAlert;
+// Tranche 2a, lot 1.7 : session Checkout creee au clic, par enseigne, carte seulement.
+exports.createContractCheckoutSession = require('./merchant_contract_checkout').createContractCheckoutSession;
+// Tranche 2a, lot 1.5 : retractation (art. 7).
+exports.withdrawMerchantContract = require('./merchant_contract_withdrawal').withdrawMerchantContract;
+exports.adminRecordWithdrawal = require('./merchant_contract_withdrawal').adminRecordWithdrawal;
+// Version minimale (suivi manuel) : digest quotidien en lecture seule.
+exports.merchantContractDigest = require('./merchant_contract_digest').merchantContractDigest;
+// Tranche 2b, lot 1.9 : taches planifiees (2e generation, heure de Paris).
+exports.merchantContractSchedule = require('./merchant_contract_schedule').merchantContractSchedule;
+// Tranche 2b, lot 1.12 : fins de contrat (art. 9, 10, 11, 18, 23).
+exports.disableMerchantRenewal = require('./merchant_contract_end').disableMerchantRenewal;
+exports.adminRefundRenewal = require('./merchant_contract_end').adminRefundRenewal;
+exports.adminEndContract = require('./merchant_contract_end').adminEndContract;
 exports.adminSetMerchantManualAccess =
   require('./merchant_referral_engine').adminSetMerchantManualAccess;
 exports.generateMerchantReferralCode =
@@ -38,8 +76,6 @@ exports.adminRejectMerchantReferral =
   require('./merchant_referral_engine').adminRejectMerchantReferral;
 exports.adminMarkMerchantReferralPaid =
   require('./merchant_referral_engine').adminMarkMerchantReferralPaid;
-exports.adminSetMerchantCustomOffer =
-  require('./merchant_referral_engine').adminSetMerchantCustomOffer;
 // Parrainage commercant a l'inscription (code ambassadeur), distinct du
 // parrainage joueur, et confirmation manuelle du premier abonnement paye.
 exports.adminConfirmMerchantFirstPayment =
