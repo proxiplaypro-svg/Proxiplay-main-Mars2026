@@ -1,0 +1,270 @@
+# Checklist ProxiPlay 1.1.5
+
+Document de référence de la version 1.1.5. Une case se coche quand le point est développé, testé et validé.
+Mise à jour : 16/12/2026.
+
+## Vue d'ensemble
+
+- [ ] 1. Améliorer le message incitant à scanner les QR codes en boutique.
+- [ ] 2. Permettre une tentative supplémentaire en boutique via les QR codes existants.
+- [ ] 3. Rendre les notifications push cliquables.
+- [ ] 4. Intégrer le règlement du parrainage commerçant et les conditions du bon de 50 €.
+- [ ] 5. Intégrer le consentement newsletter et sa gestion RGPD.
+- [ ] 6. Afficher automatiquement les dates de début et de fin du défi d'assiduité.
+- [ ] 7. Afficher le titre personnalisé du défi renseigné dans l'Admin.
+- [ ] 8. Afficher correctement les centimes des lots. Précisions ci-dessous.
+- [ ] 9. Améliorer le cadrage des images des lots.
+- [ ] 10. Adapter les instructions dans « Mes lots » lorsque ProxiPlay remet directement le lot.
+- [ ] 11. Vérifier le comportement des mises à jour Android et iOS.
+- [ ] 12. Ajouter la popup « À demain ! » lorsque le joueur a épuisé toutes ses parties, bonus compris, avec
+      l'option « J'ai compris, ne plus afficher ce message ».
+- [ ] 13. Placer la rubrique « Le jeu du parrainage » selon le statut réel de la campagne : emplacement actuel si elle
+      est active, juste après « Jeux terminés » et avant les bandeaux parrainage commerçant et publicité, une fois le
+      tirage effectué. Respecter le masquage Admin,
+      supprimer le délai automatique de 14 jours, ne considérer que le dernier jeu tiré sans faire réapparaître
+      les anciens jeux masqués et corriger la prise en compte du masquage lors du rafraîchissement de l'accueil.
+      Admin en production ; application à développer. Précisions ci-dessous.
+- [ ] 14. Corriger le singulier et le pluriel du compteur de chances (« 0 chance », « 1 chance », « 2 chances ») et des
+      autres compteurs de l'application. Précisions ci-dessous.
+      Compteur de chances : développé, tests automatiques et émulateur validés. Validation sur téléphone physique : en
+      attente. Autres compteurs : à faire.
+- [ ] 15. Faire réapparaître automatiquement la bannière classique de parrainage dès que le joueur n'a plus aucune partie,
+      bonus compris, et qu'aucun jeu de parrainage n'est actif. Précisions ci-dessous.
+      Développé, tests automatiques et émulateur validés. Validation sur téléphone physique : en attente.
+- [ ] 16. Case « J'accepte les CGV » pour les commerçants : obligatoire à l'inscription pro, demandée une seule fois
+      à la connexion d'un commerçant déjà inscrit, trace côté serveur et statut dans la fiche Admin.
+      Développé, tests automatiques validés ; fusionné dans la 1.1.5 ; Admin en production. Reste : déploiement et
+      essais sur téléphone. Précisions ci-dessous.
+- [ ] 17. Fonctions de souscription V2.1 (`phase1-t2b`) réunies dans la 1.1.5, fin des tarifs négociés (remplacés par
+      les codes promotionnels de première année). Fusionné ; reste le déploiement. Précisions ci-dessous.
+
+## 8. Centimes des lots
+
+Pour le défi d'assiduité, le serveur et l'Admin acceptent déjà les centimes. L'application les tronque encore :
+
+- [ ] `lib/models/monthly_challenge_models.dart` : `prizeValue` en `double` dans les deux modèles.
+- [ ] `formatChallengePrizeValue` (`lib/components/monthly_challenge_banner_widget.dart`) : « 11,90 € », « 100 € ».
+- [ ] Cloud Function `getMonthlyChallengesState` : à déployer avec la 1.1.5, après validation.
+
+## 13. Rubrique « Le jeu du parrainage » sur l'accueil
+
+### Admin (dépôt proxiplay-admin)
+
+- [x] Masquer et réafficher un jeu terminé (`ended` <-> `ended_hidden`), développé et testé
+- [x] Déploiement de l'Admin en production le 14/12/2026 (`main` 3e9c3e9)
+- [x] Masquage du jeu du Grand Morien, par Pascal depuis l'Admin (14/12/2026)
+
+Aucune Cloud Function ni règle Firestore à déployer. Le masquage agit déjà sur la 1.1.4.
+
+### Application : à développer
+
+Fichier : `lib/pages/joueur/home_joueur_page/home_joueur_page_widget.dart`
+
+- [ ] L'emplacement dépend du statut réel de la campagne (`status` et `draw_status`), jamais d'une date ni d'un
+      réglage séparé.
+- [ ] Jeu actif : emplacement prioritaire actuel inchangé.
+- [ ] Nouvelle campagne activée, à la main ou automatiquement : retour automatique à l'emplacement prioritaire.
+- [ ] Tirage effectué, jeu terminé et visible : la rubrique complète passe juste après « JEUX TERMINÉS »,
+      avant le parrainage commerçant (`_buildMerchantReferralZone`) et le bandeau publicitaire
+      (`_buildAdHomeReferralBannerZone`). Sur l'accueil filtré par valeur de lot (`prize_value_filtered`), sans
+      « JEUX TERMINÉS » : après la dernière rubrique de jeux, avant ces deux mêmes bandeaux.
+- [ ] Rubrique terminée : conserver le visuel du lot, le nom du gagnant et le message « Le tirage a eu lieu, merci
+      à tous les parrains ! ».
+- [ ] Ne pas modifier l'ordre des autres rubriques.
+- [ ] Jeu masqué (`ended_hidden`) : aucun affichage, aucun espace vide.
+- [ ] Supprimer `_drawnReferralGameDisplayDays` et la disparition après 14 jours.
+- [ ] Ne considérer que **le dernier jeu tiré** : requête sur `draw_status == 'completed'` seul, tri par
+      `drawn_at`, puis affichage seulement si son `status` est `ended`. En gardant le filtre sur `ended`,
+      masquer le dernier jeu ferait réapparaître un ancien jeu (le jeu « test » tiré le 30/10/2026).
+- [ ] Un jeu actif remplace le jeu terminé : jamais les deux à la fois.
+- [ ] Une seule écoute de `_activeReferralGamesStream` pour les deux emplacements : un second
+      StreamBuilder sur ce flux resterait en attente.
+- [ ] Remettre `_lastDrawnReferralGameFuture` à null dans `_refreshHomeContent` : aujourd'hui, tirer pour
+      rafraîchir ne prend pas en compte un masquage.
+- [ ] Invité : toujours aucune requête sur `referral_games`.
+
+### Tests
+
+- [ ] Adapter `test/home_joueur_referral_section_source_test.dart` et
+      `test/home_joueur_stream_sharing_source_test.dart` (ordre des rubriques, flux unique).
+- [ ] Sur appareil : actif ; terminé visible ; terminé visible tiré depuis plus de 14 jours ; masqué ;
+      réaffiché ; passage d'actif à tiré (la rubrique descend) ; dernier jeu masqué avec un ancien jeu visible ; nouveau jeu activé après un masquage.
+- [ ] Gagnant d'un jeu masqué : le lot reste dans « Mes lots » et peut être retiré.
+
+### Avant publication
+
+- [ ] Vérifier que le jeu du Grand Morien est toujours dans l'état voulu (masqué depuis le 14/12/2026) : sans la limite
+      de 14 jours, un jeu réaffiché reste visible sans limite de durée.
+
+## 14. Singulier et pluriel des compteurs
+
+Règle en français : singulier pour 0 et 1, pluriel à partir de 2. Dans le code : `n > 1`, jamais `n == 1`.
+
+À corriger côté joueur et commerçant :
+
+- [ ] Compteur de chances, `lib/components/app_bar_joueur_widget.dart` : affichait « 0 chances ». Développé, tests
+      automatiques et émulateur validés le 14/12/2026, fusionné dans la 1.1.5 le 16/12/2026 (PR #6). Validation sur
+      téléphone physique : en attente.
+- [ ] « Mes lots », `lots_joueur_page_widget.dart` : « 0 lots gagnés », « 0 retirés », « 0 expirés ».
+- [ ] Fiche jeu commerçant, `jeu_detail_commercant_page_widget.dart` : « 0 lots ».
+- [ ] Défi d'assiduité, `bonus_game_card_widget.dart` et `monthly_challenge_banner_widget.dart` : « jours » est fixe,
+      d'où « 1 jours » pour un objectif d'un jour.
+
+À corriger dans les écrans d'administration de l'application :
+
+- [ ] `delete_comm_admin_page_widget.dart` : « 0 jeux en cours », « 1 jeux en cours ».
+- [ ] `monthly_challenge_stats_admin_page_widget.dart` : « 1 jours ».
+
+Côté serveur, indépendant de la version mobile :
+
+- [ ] Notification de fin de jeu suivi (`firebase/functions/index.js`) : « se termine dans 1 jours » si le délai réglé
+      est d'un jour. Cloud Function à déployer séparément, après validation.
+
+Déjà corrects : parties du jour et parties bonus, tickets et chances de la fiche jeu, lots à récupérer du profil,
+jours restants du défi, nombre de joueurs et de commerçants dans l'administration.
+
+- [ ] Test automatique avec 0, 1 et 2 pour chaque compteur corrigé.
+
+## 15. Bannière classique de parrainage sur l'accueil
+
+Règle confirmée le 14/12/2026 : la bannière n'apparaît que si le joueur n'a plus aucune partie, bonus compris, et
+qu'aucun jeu de parrainage n'est actif. Cette condition est volontaire et conservée.
+
+### Diagnostic (14/12/2026)
+
+Le masquage du jeu n'est pas en cause : pour les statuts `ended`, `ended_hidden`, `suspended` ou sans jeu,
+`getSharePromoState` répond `showBanner: true` (vérifié dans l'émulateur). Seul un jeu actif donne `false`.
+
+Cause : l'application ne lisait cette réponse qu'au chargement de l'accueil. Une réponse reçue pendant un jeu actif, ou un
+échec réseau, laissait la bannière masquée une fois la dernière partie jouée.
+
+### Application : développé, fusionné dans la 1.1.5 le 16/12/2026 (PR proxiplaypro-svg/Proxiplay-main-Mars2026#6)
+
+- [x] Réponse du serveur relue dès que la dernière partie est jouée, bonus compris.
+- [x] Réponse relue quand un jeu de parrainage démarre ou s'arrête alors que le joueur n'a plus de partie.
+- [x] Nouveaux essais après un échec réseau.
+- [x] Condition d'affichage, priorité du message « Bonus parrainage actif » et désactivation à distance inchangées.
+- [x] Tests automatiques : `test/invite_banner_refresh_test.dart`.
+
+### Essais
+
+Correction validée par Pascal le 14/12/2026, sous réserve de son essai sur téléphone. Version de test Android prête, sur
+des données fictives locales : `C:\dev\PROXIPLAY\_recette-1.1.5\lancer-recette.ps1`.
+
+Vérifié le 14/12/2026 sur un téléphone Android virtuel, sans relancer l'application :
+
+- [x] Dernière partie jouée puis retour à l'accueil : la bannière apparaît.
+- [x] Partie bonus restante : pas de bannière ; elle apparaît une fois le bonus joué.
+- [x] À zéro partie, jeu de parrainage activé : la bannière disparaît ; jeu terminé ou masqué : elle est affichée.
+
+Validation sur téléphone physique, en attente :
+
+- [ ] Compteur : « 2 chances », « 1 chance », « 0 chance ».
+- [ ] Bannière après la dernière partie, sans relancer l'application.
+- [ ] Pas de bannière avec un bonus restant, ni pendant un jeu de parrainage actif.
+- [ ] iPhone : à vérifier avec la version de test iOS, non préparée à ce jour (pas de compilation iOS pour le moment).
+
+## 16. CGV commerçant
+
+Texte validé de la case : « J'ai lu et j'accepte les conditions générales de vente PROXIPLAY (version 2.1, applicables
+à compter du 1er décembre 2026). » Le lien « conditions générales de vente » ouvre
+`https://www.proxiplay.fr/legal-content/sections/CGV.pdf` par simple appui.
+
+Hors application : sur le site, la souscription en ligne demande déjà l'acceptation des CGV (espace professionnel).
+
+### Développement
+
+- [x] Application et Cloud Functions (version v2) fusionnées dans la 1.1.5 le 16/12/2026 : PR
+      proxiplaypro-svg/Proxiplay-main-Mars2026#4.
+- [x] Admin, statut « CGV v2.1 acceptées le JJ/MM/AAAA à HH:MM » ou « CGV non acceptées » dans la fiche commerçant :
+      PR proxiplaypro-svg/proxiplay-admin#6, fusionnée et **en production le 16/12/2026**. Affiche « non acceptées »
+      pour tous tant que les Functions ne sont pas déployées.
+- [x] Tests automatiques (15/12/2026) : `flutter analyze` sans erreur ; tests CGV verts ; suite Flutter complète sans
+      nouvel échec (les 15 échecs déjà présents sur la base restent) ; suite Functions sur émulateurs verte.
+- [x] Correctif des points 14 et 15 réuni avec la PR #4 dans la 1.1.5 (PR #6, 16/12/2026) ; `flutter analyze` sans
+      erreur sur la branche fusionnée.
+
+### Mise en production, dans cet ordre
+
+Voir aussi le point 17 : le déploiement des Functions et des règles se fait désormais en une fois, depuis la 1.1.5.
+
+- [ ] Vérifier en production `app_config/merchant_contracts.cgv` (version `2.1`, sha256, storage_path, url,
+      effective_date). Incomplet : aucune acceptation n'est enregistrée (`cgv_config_unavailable`).
+- [ ] Déployer les Cloud Functions depuis `release/proxiplay-1.1.5` (point 17), dont `recordMerchantCgvAcceptance` et
+      `getMerchantCgvStatus`.
+- [ ] Déployer les règles Firestore depuis `release/proxiplay-1.1.5` (point 17).
+- [ ] Publier l'application 1.1.5.
+- [ ] Essai avec un compte commerçant de test en production, puis ouvrir l'interrupteur `app_config/merchant_cgv_gate`
+      (`enabled: true`) : sans lui, l'écran CGV ne s'affiche pas à la connexion. L'acceptation à l'inscription est
+      enregistrée dans tous les cas. Interrupteur ouvert, un commerçant qui ne peut pas accepter (Functions absentes,
+      configuration incomplète) reste bloqué sur l'écran CGV.
+- [x] Déployer l'Admin (PR #6) : en production le 16/12/2026.
+
+### Essais sur téléphone physique
+
+- [ ] Inscription pro : texte exact, case non cochée, lien ouvert par simple appui, case CGU / confidentialité
+      présente ; inscription bloquée tant que les deux cases ne sont pas cochées.
+- [ ] Inscription pro réussie : acceptation enregistrée (`source: "signup"`) ; en mode avion, inscription non
+      bloquée et acceptation renvoyée au lancement suivant.
+- [ ] Commerçant existant sans CGV, interrupteur ouvert : écran CGV au lancement ; « Continuer » grisé tant que la
+      case n'est pas cochée ; erreur réseau avec « Réessayer » ; « Se déconnecter » ; écran absent ensuite.
+- [ ] Interrupteur fermé : aucun écran CGV, accès normal.
+- [ ] Joueur : aucun changement.
+- [ ] Fiche commerçant dans l'Admin : « non acceptées », puis date et heure de Paris après acceptation.
+
+### Limites connues
+
+- [x] Règle de création de `users/{uid}` (`isAllowedSelfUserCreate`) : `cgv_accepted_version` et `cgv_accepted_at`
+      refusés à la création (15/12/2026). Dans la 1.1.5 (PR #4, et règles de `phase1-t2b` réunies par la PR #7).
+      La PR proxiplaypro-svg/Proxiplay-main-Mars2026#5 (même correctif vers `phase1-t2b`) n'est plus nécessaire pour
+      la 1.1.5.
+- [ ] Déploiement de ces règles : voir le point 17.
+- Un commerçant ouvrant l'application par un lien profond (QR de jeu) ne passe pas par l'écran de connexion : la case
+  lui sera demandée au passage suivant par cet écran.
+- Les téléphones restés en 1.1.4 ou avant ne verront pas la case : pas de trace d'acceptation pour eux tant qu'ils ne
+  mettent pas l'application à jour.
+- À trancher par le juriste : les CGV sont applicables depuis le 1er décembre 2026, mais aucune acceptation n'est
+  encore enregistrée dans l'application.
+
+## 17. Souscription V2.1 et tarifs négociés
+
+### Fusion de `phase1-t2b` dans la 1.1.5
+
+- [x] Fusionnée le 16/12/2026, sans conflit : PR proxiplaypro-svg/Proxiplay-main-Mars2026#7 (`release/proxiplay-1.1.5`
+      en `9d21f6a`). Apporte les fonctions de souscription V2.1 (contrats commerçant, webhooks Stripe, alertes Admin)
+      et les règles Firestore et Storage de `phase1-t2b`. Aucun fichier de l'application Flutter modifié.
+- [x] `firestore.rules` = règles de `phase1-t2b` + correctif CGV du point 16.
+- [x] Suite Functions complète sur émulateurs : 1192 tests sur 1192 (`--test-concurrency=1`).
+- [x] Conséquence : la consigne « ne jamais déployer les Functions depuis une branche sans `phase1-t2b` » est levée
+      pour la 1.1.5.
+
+### Fin des tarifs négociés
+
+Les CGV V2.1 (art. 3 et 5, d'après le code) prévoient le catalogue uniquement ; les remises passent par un code de
+première année. Décision du 16/12/2026 : une remise sur la première année suffit.
+
+- [x] La fusion supprime la fonction `adminSetMerchantCustomOffer` (décision phase0 lot 0.10).
+- [x] Admin : boutons « Fixer un tarif », « Modifier », « Retirer » retirés de la page Abonnements ; anciens tarifs
+      affichés en lecture seule ; renvoi vers « Commerciaux et codes ». PR proxiplaypro-svg/proxiplay-admin#17,
+      **en production le 16/12/2026**.
+- [ ] Vérifier dans la console Firebase la collection `merchant_custom_offers` : après le déploiement des Functions,
+      les commerçants concernés renouvellent au prix catalogue. Les prévenir.
+
+Pour accorder une remise : Admin, « Commerciaux et codes », code à usage unique (1 utilisation maximum), limité à
+l'offre, avec une date de fin. Le commerçant le saisit dans « Code promotionnel » au moment de la souscription sur le
+site. Limites : première année seulement, au moins 1 € HT restant à payer, code non lié à un compte, utilisation
+comptée à la confirmation du contrat par l'admin.
+
+### Déploiement depuis `release/proxiplay-1.1.5`, dans cet ordre
+
+- [ ] Console Firebase : comparer les règles en ligne avec `firebase/firestore.rules` et `firebase/storage.rules` du
+      dépôt ; rien d'utile ne doit manquer dans le dépôt.
+- [ ] `firebase deploy --only functions` : lire la liste des suppressions proposée. Seule `adminSetMerchantCustomOffer`
+      est attendue ; toute autre fonction dans la liste, arrêter.
+- [ ] `firebase deploy --only firestore:rules` (puis `storage` si les règles Storage diffèrent de la console).
+- [ ] Puis la suite du point 16 (publication de l'application, interrupteur CGV).
+
+### Autres PR ouvertes vers la 1.1.5
+
+- [ ] PR proxiplaypro-svg/Proxiplay-main-Mars2026#3 (modèle d'e-mail aux gagnants), ouverte le 11/12/2026 : à
+      décider si elle entre dans la 1.1.5.
