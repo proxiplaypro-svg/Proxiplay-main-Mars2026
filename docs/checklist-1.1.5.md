@@ -260,11 +260,18 @@ comptée à la confirmation du contrat par l'admin.
 - [ ] Console Firebase : comparer les règles en ligne avec `firebase/firestore.rules` et `firebase/storage.rules` du
       dépôt ; rien d'utile ne doit manquer dans le dépôt.
 - [ ] `firebase deploy --only functions` : lire la liste des suppressions proposée. Seule `adminSetMerchantCustomOffer`
-      est attendue ; toute autre fonction dans la liste, arrêter.
+      est attendue ; toute autre fonction dans la liste, arrêter. Cas possible : `adminSetMerchantReferralReward`, si elle
+      a été déployée depuis la branche de la PR #2 (voir ci-dessous) ; décider avant de confirmer.
 - [ ] `firebase deploy --only firestore:rules` (puis `storage` si les règles Storage diffèrent de la console).
 - [ ] Puis la suite du point 16 (publication de l'application, interrupteur CGV).
 
-### Autres PR vers la 1.1.5
+### Autres PR
 
 - [x] PR proxiplaypro-svg/Proxiplay-main-Mars2026#3 (e-mail gagnant modifiable depuis l'Admin) : fermée sans fusion le
       16/12/2026, hors 1.1.5. Branche `feat/prize-winner-email-template` conservée.
+- [x] PR proxiplaypro-svg/Proxiplay-main-Mars2026#2 (« Parrainage commerçant, publicités et chantiers 1.1.2 à 1.1.5
+      vers main », 133 commits) : fermée sans fusion le 16/12/2026. Ses commits sont dans la 1.1.5, sauf un.
+- [ ] Commit `bb3dfff` « lot du parrainage géré dans l'Admin » (26/11/2026), présent **uniquement** sur la branche
+      `feat/merchant-referral-reward` (ni 1.1.4, ni 1.1.5, ni Admin) : lot défini dans l'Admin au lieu de 50 € fixes,
+      fonction `adminSetMerchantReferralReward`, affichage du lot dans l'application. À décider : le reprendre dans une
+      version suivante ou l'abandonner. Ne pas supprimer la branche d'ici là.
