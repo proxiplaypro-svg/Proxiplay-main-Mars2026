@@ -257,6 +257,10 @@ comptée à la confirmation du contrat par l'admin.
 
 ### Déploiement depuis `release/proxiplay-1.1.5`, dans cet ordre
 
+- [ ] Vérification automatique, lecture seule, depuis `firebase/functions` :
+      `gcloud auth application-default login` puis `npm run preflight:1.1.5`. Liste les fonctions que le déploiement
+      supprimerait, contrôle `app_config/merchant_contracts.cgv` et `merchant_cgv_gate`, liste `merchant_custom_offers`
+      et compare les règles en ligne au dépôt. Aucun STOP avant de continuer.
 - [ ] Console Firebase : comparer les règles en ligne avec `firebase/firestore.rules` et `firebase/storage.rules` du
       dépôt ; rien d'utile ne doit manquer dans le dépôt.
 - [ ] `firebase deploy --only functions` : lire la liste des suppressions proposée. Seule `adminSetMerchantCustomOffer`
