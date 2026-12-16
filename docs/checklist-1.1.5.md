@@ -216,8 +216,8 @@ Voir aussi le point 17 : le déploiement des Functions et des règles se fait d�
 
 - [x] Règle de création de `users/{uid}` (`isAllowedSelfUserCreate`) : `cgv_accepted_version` et `cgv_accepted_at`
       refusés à la création (15/12/2026). Dans la 1.1.5 (PR #4, et règles de `phase1-t2b` réunies par la PR #7).
-      La PR proxiplaypro-svg/Proxiplay-main-Mars2026#5 (même correctif vers `phase1-t2b`) n'est plus nécessaire pour
-      la 1.1.5.
+      La PR proxiplaypro-svg/Proxiplay-main-Mars2026#5 (même correctif vers `phase1-t2b`) a été fermée sans fusion
+      le 16/12/2026 : `phase1-t2b` n'a donc pas ce correctif. Ne jamais déployer les règles depuis `phase1-t2b`.
 - [ ] Déploiement de ces règles : voir le point 17.
 - Un commerçant ouvrant l'application par un lien profond (QR de jeu) ne passe pas par l'écran de connexion : la case
   lui sera demandée au passage suivant par cet écran.
@@ -264,7 +264,7 @@ comptée à la confirmation du contrat par l'admin.
 - [ ] `firebase deploy --only firestore:rules` (puis `storage` si les règles Storage diffèrent de la console).
 - [ ] Puis la suite du point 16 (publication de l'application, interrupteur CGV).
 
-### Autres PR ouvertes vers la 1.1.5
+### Autres PR vers la 1.1.5
 
-- [ ] PR proxiplaypro-svg/Proxiplay-main-Mars2026#3 (modèle d'e-mail aux gagnants), ouverte le 11/12/2026 : à
-      décider si elle entre dans la 1.1.5.
+- [x] PR proxiplaypro-svg/Proxiplay-main-Mars2026#3 (e-mail gagnant modifiable depuis l'Admin) : fermée sans fusion le
+      16/12/2026, hors 1.1.5. Branche `feat/prize-winner-email-template` conservée.
