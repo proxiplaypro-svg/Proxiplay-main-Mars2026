@@ -1,7 +1,7 @@
 # Checklist ProxiPlay 1.1.5
 
 Document de référence de la version 1.1.5. Une case se coche quand le point est développé, testé et validé.
-Mise à jour : 15/12/2026.
+Mise à jour : 16/12/2026.
 
 ## Vue d'ensemble
 
@@ -33,7 +33,10 @@ Mise à jour : 15/12/2026.
       Développé, tests automatiques et émulateur validés. Validation sur téléphone physique : en attente.
 - [ ] 16. Case « J'accepte les CGV » pour les commerçants : obligatoire à l'inscription pro, demandée une seule fois
       à la connexion d'un commerçant déjà inscrit, trace côté serveur et statut dans la fiche Admin.
-      Développé, tests automatiques validés ; PR ouvertes, non fusionnées. Précisions ci-dessous.
+      Développé, tests automatiques validés ; fusionné dans la 1.1.5 ; Admin en production. Reste : déploiement et
+      essais sur téléphone. Précisions ci-dessous.
+- [ ] 17. Fonctions de souscription V2.1 (`phase1-t2b`) réunies dans la 1.1.5, fin des tarifs négociés (remplacés par
+      les codes promotionnels de première année). Fusionné ; reste le déploiement. Précisions ci-dessous.
 
 ## 8. Centimes des lots
 
@@ -100,7 +103,7 @@ Règle en français : singulier pour 0 et 1, pluriel à partir de 2. Dans le cod
 À corriger côté joueur et commerçant :
 
 - [ ] Compteur de chances, `lib/components/app_bar_joueur_widget.dart` : affichait « 0 chances ». Développé, tests
-      automatiques et émulateur validés le 14/12/2026 (branche `fix/compteur-banniere-parrainage-1.1.5`). Validation sur
+      automatiques et émulateur validés le 14/12/2026, fusionné dans la 1.1.5 le 16/12/2026 (PR #6). Validation sur
       téléphone physique : en attente.
 - [ ] « Mes lots », `lots_joueur_page_widget.dart` : « 0 lots gagnés », « 0 retirés », « 0 expirés ».
 - [ ] Fiche jeu commerçant, `jeu_detail_commercant_page_widget.dart` : « 0 lots ».
@@ -135,7 +138,7 @@ Le masquage du jeu n'est pas en cause : pour les statuts `ended`, `ended_hidden`
 Cause : l'application ne lisait cette réponse qu'au chargement de l'accueil. Une réponse reçue pendant un jeu actif, ou un
 échec réseau, laissait la bannière masquée une fois la dernière partie jouée.
 
-### Application : développé, branche `fix/compteur-banniere-parrainage-1.1.5` (PR #6 vers la 1.1.5)
+### Application : développé, fusionné dans la 1.1.5 le 16/12/2026 (PR proxiplaypro-svg/Proxiplay-main-Mars2026#6)
 
 - [x] Réponse du serveur relue dès que la dernière partie est jouée, bonus compris.
 - [x] Réponse relue quand un jeu de parrainage démarre ou s'arrête alors que le joueur n'a plus de partie.
@@ -171,27 +174,31 @@ Hors application : sur le site, la souscription en ligne demande déjà l'accept
 
 ### Développement
 
-- [x] Application et Cloud Functions (version v2) fusionnées dans la 1.1.5, sans conflit : PR
-      proxiplaypro-svg/Proxiplay-main-Mars2026#4 (branche `feat/merchant-cgv-v2-1.1.5`), à relire et fusionner.
+- [x] Application et Cloud Functions (version v2) fusionnées dans la 1.1.5 le 16/12/2026 : PR
+      proxiplaypro-svg/Proxiplay-main-Mars2026#4.
 - [x] Admin, statut « CGV v2.1 acceptées le JJ/MM/AAAA à HH:MM » ou « CGV non acceptées » dans la fiche commerçant :
-      PR proxiplaypro-svg/proxiplay-admin#6, à relire et fusionner.
+      PR proxiplaypro-svg/proxiplay-admin#6, fusionnée et **en production le 16/12/2026**. Affiche « non acceptées »
+      pour tous tant que les Functions ne sont pas déployées.
 - [x] Tests automatiques (15/12/2026) : `flutter analyze` sans erreur ; tests CGV verts ; suite Flutter complète sans
-      nouvel échec (les 15 échecs déjà présents sur la base restent) ; suite Functions sur émulateurs verte, hors un
-      test de parrainage instable sans rapport (`referral_schedules.test.js`, vert 3 fois sur 3 relancé seul).
-- [ ] Réunir dans la 1.1.5 la PR #4 et le correctif des points 14 et 15 : PR
-      proxiplaypro-svg/Proxiplay-main-Mars2026#6 ouverte (15/12/2026). Les deux PR se combinent sans conflit (essai
-      local, tests sans nouvel échec) ; à fusionner dans n'importe quel ordre.
+      nouvel échec (les 15 échecs déjà présents sur la base restent) ; suite Functions sur émulateurs verte.
+- [x] Correctif des points 14 et 15 réuni avec la PR #4 dans la 1.1.5 (PR #6, 16/12/2026) ; `flutter analyze` sans
+      erreur sur la branche fusionnée.
 
 ### Mise en production, dans cet ordre
 
-- [ ] Cloud Functions `recordMerchantCgvAcceptance` et `getMerchantCgvStatus` à déployer. **Jamais depuis une branche
-      qui ne contient pas `phase1-t2b`** : les fonctions de souscription V2.1 en production seraient supprimées.
-- [ ] Vérifier en production `app_config/merchant_contracts.cgv` (version, sha256, storage_path, url,
+Voir aussi le point 17 : le déploiement des Functions et des règles se fait désormais en une fois, depuis la 1.1.5.
+
+- [ ] Vérifier en production `app_config/merchant_contracts.cgv` (version `2.1`, sha256, storage_path, url,
       effective_date). Incomplet : aucune acceptation n'est enregistrée (`cgv_config_unavailable`).
+- [ ] Déployer les Cloud Functions depuis `release/proxiplay-1.1.5` (point 17), dont `recordMerchantCgvAcceptance` et
+      `getMerchantCgvStatus`.
+- [ ] Déployer les règles Firestore depuis `release/proxiplay-1.1.5` (point 17).
 - [ ] Publier l'application 1.1.5.
-- [ ] Ouvrir l'interrupteur `app_config/merchant_cgv_gate` (`enabled: true`) : sans lui, l'écran CGV ne s'affiche
-      pas à la connexion. L'acceptation à l'inscription est enregistrée dans tous les cas.
-- [ ] Déployer l'Admin (PR #6).
+- [ ] Essai avec un compte commerçant de test en production, puis ouvrir l'interrupteur `app_config/merchant_cgv_gate`
+      (`enabled: true`) : sans lui, l'écran CGV ne s'affiche pas à la connexion. L'acceptation à l'inscription est
+      enregistrée dans tous les cas. Interrupteur ouvert, un commerçant qui ne peut pas accepter (Functions absentes,
+      configuration incomplète) reste bloqué sur l'écran CGV.
+- [x] Déployer l'Admin (PR #6) : en production le 16/12/2026.
 
 ### Essais sur téléphone physique
 
@@ -208,11 +215,56 @@ Hors application : sur le site, la souscription en ligne demande déjà l'accept
 ### Limites connues
 
 - [x] Règle de création de `users/{uid}` (`isAllowedSelfUserCreate`) : `cgv_accepted_version` et `cgv_accepted_at`
-      refusés à la création (15/12/2026). Dans la 1.1.5 (PR #4) et vers `phase1-t2b` (PR
-      proxiplaypro-svg/Proxiplay-main-Mars2026#5).
-- [ ] Déployer ces règles **depuis la PR #5 uniquement**, après comparaison avec les règles affichées dans la console
-      Firebase (seules ces deux lignes doivent différer) : `firebase deploy --only firestore:rules`. Jamais depuis la
-      1.1.5, dont les règles n'ont pas celles de `phase1-t2b`.
+      refusés à la création (15/12/2026). Dans la 1.1.5 (PR #4, et règles de `phase1-t2b` réunies par la PR #7).
+      La PR proxiplaypro-svg/Proxiplay-main-Mars2026#5 (même correctif vers `phase1-t2b`) n'est plus nécessaire pour
+      la 1.1.5.
+- [ ] Déploiement de ces règles : voir le point 17.
 - Un commerçant ouvrant l'application par un lien profond (QR de jeu) ne passe pas par l'écran de connexion : la case
   lui sera demandée au passage suivant par cet écran.
-- Les téléphones restés en 1.1.4 ou avant ne verront pas la case.
+- Les téléphones restés en 1.1.4 ou avant ne verront pas la case : pas de trace d'acceptation pour eux tant qu'ils ne
+  mettent pas l'application à jour.
+- À trancher par le juriste : les CGV sont applicables depuis le 1er décembre 2026, mais aucune acceptation n'est
+  encore enregistrée dans l'application.
+
+## 17. Souscription V2.1 et tarifs négociés
+
+### Fusion de `phase1-t2b` dans la 1.1.5
+
+- [x] Fusionnée le 16/12/2026, sans conflit : PR proxiplaypro-svg/Proxiplay-main-Mars2026#7 (`release/proxiplay-1.1.5`
+      en `9d21f6a`). Apporte les fonctions de souscription V2.1 (contrats commerçant, webhooks Stripe, alertes Admin)
+      et les règles Firestore et Storage de `phase1-t2b`. Aucun fichier de l'application Flutter modifié.
+- [x] `firestore.rules` = règles de `phase1-t2b` + correctif CGV du point 16.
+- [x] Suite Functions complète sur émulateurs : 1192 tests sur 1192 (`--test-concurrency=1`).
+- [x] Conséquence : la consigne « ne jamais déployer les Functions depuis une branche sans `phase1-t2b` » est levée
+      pour la 1.1.5.
+
+### Fin des tarifs négociés
+
+Les CGV V2.1 (art. 3 et 5, d'après le code) prévoient le catalogue uniquement ; les remises passent par un code de
+première année. Décision du 16/12/2026 : une remise sur la première année suffit.
+
+- [x] La fusion supprime la fonction `adminSetMerchantCustomOffer` (décision phase0 lot 0.10).
+- [x] Admin : boutons « Fixer un tarif », « Modifier », « Retirer » retirés de la page Abonnements ; anciens tarifs
+      affichés en lecture seule ; renvoi vers « Commerciaux et codes ». PR proxiplaypro-svg/proxiplay-admin#17,
+      **en production le 16/12/2026**.
+- [ ] Vérifier dans la console Firebase la collection `merchant_custom_offers` : après le déploiement des Functions,
+      les commerçants concernés renouvellent au prix catalogue. Les prévenir.
+
+Pour accorder une remise : Admin, « Commerciaux et codes », code à usage unique (1 utilisation maximum), limité à
+l'offre, avec une date de fin. Le commerçant le saisit dans « Code promotionnel » au moment de la souscription sur le
+site. Limites : première année seulement, au moins 1 € HT restant à payer, code non lié à un compte, utilisation
+comptée à la confirmation du contrat par l'admin.
+
+### Déploiement depuis `release/proxiplay-1.1.5`, dans cet ordre
+
+- [ ] Console Firebase : comparer les règles en ligne avec `firebase/firestore.rules` et `firebase/storage.rules` du
+      dépôt ; rien d'utile ne doit manquer dans le dépôt.
+- [ ] `firebase deploy --only functions` : lire la liste des suppressions proposée. Seule `adminSetMerchantCustomOffer`
+      est attendue ; toute autre fonction dans la liste, arrêter.
+- [ ] `firebase deploy --only firestore:rules` (puis `storage` si les règles Storage diffèrent de la console).
+- [ ] Puis la suite du point 16 (publication de l'application, interrupteur CGV).
+
+### Autres PR ouvertes vers la 1.1.5
+
+- [ ] PR proxiplaypro-svg/Proxiplay-main-Mars2026#3 (modèle d'e-mail aux gagnants), ouverte le 11/12/2026 : à
+      décider si elle entre dans la 1.1.5.
