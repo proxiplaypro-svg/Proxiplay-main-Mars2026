@@ -105,6 +105,9 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
   DateTime? _lastResumeRefresh;
   late Future<SharePromoStateViewModel?> _sharePromoFuture;
   SharePromoStateViewModel? _latestSharePromoState;
+  final _inviteBannerRefresh = HomeInviteBannerRefresh();
+  int _sharePromoRequest = 0;
+  String? _sharePromoRequestUid;
   // Bloc "Parrainer un commercant" (bas de Home), pilotable sans release
   // depuis app_config/merchant_referral.enabled -- meme logique fail-closed
   // que le bonus de parrainage joueur ci-dessus (voir
@@ -687,6 +690,11 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
       stream: _activeReferralGamesStream,
       builder: (context, referralSnapshot) {
         final docs = referralSnapshot.data?.docs ?? const [];
+        if (referralSnapshot.hasData &&
+            _inviteBannerRefresh
+                .onActiveGameChanged(docs.isEmpty ? null : docs.first.id)) {
+          _reloadSharePromoStateAfterBuild();
+        }
         if (docs.isNotEmpty) {
           // No promise of a win: tickets give a chance in the draw.
           return section(
@@ -904,20 +912,38 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
   }
 
   Future<SharePromoStateViewModel?> _loadSharePromoState() async {
+    final request = ++_sharePromoRequest;
     if (isGuestOrAnonymous || currentUserUid.isEmpty) {
+      _sharePromoRequestUid = null;
       _latestSharePromoState = null;
       return null;
     }
-    try {
-      final state = await _sharePromoService.getSharePromoState();
-      _latestSharePromoState = state;
+    final uid = currentUserUid;
+    _sharePromoRequestUid = uid;
+    final state = await loadWithRetries(
+      _sharePromoService.getSharePromoState,
+      isCurrent: () =>
+          mounted && request == _sharePromoRequest && currentUserUid == uid,
+    );
+    // An older answer never replaces the one of a newer request.
+    if (request != _sharePromoRequest) {
+      return null;
+    }
+    _latestSharePromoState = state;
+    if (state != null) {
       _presentReferralBonusNotice(state.referralBonusNotice);
       _presentReferralTicketNotice(state.referralTicketNotice);
-      return state;
-    } catch (_) {
-      _latestSharePromoState = null;
-      return null;
     }
+    return state;
+  }
+
+  /// Reads the invite banner state again, after the current build.
+  void _reloadSharePromoStateAfterBuild() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      safeSetState(() {
+        _sharePromoFuture = _loadSharePromoState();
+      });
+    });
   }
 
   /// Congratulation of a granted referral bonus: once per bonus, never after
@@ -1763,6 +1789,17 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
         );
         final hasRemainingPart = remainingPart > 0;
         final hasNoRemainingPart = remainingPart <= 0;
+        // Derniere partie jouee : l'etat de la banniere est relu tout de
+        // suite, sans attendre un rafraichissement de l'accueil.
+        if (currentUserDocument != null &&
+            !isGuestOrAnonymous &&
+            _inviteBannerRefresh.onPlaysChanged(
+              uid: currentUserUid,
+              playableParts: remainingPart,
+              loadedForUid: _sharePromoRequestUid,
+            )) {
+          _reloadSharePromoStateAfterBuild();
+        }
 
         // Espacement AVANT le titre gere ici (pas de marge externe sur la
         // Column parente) : quand la section est masquee, aucun espace

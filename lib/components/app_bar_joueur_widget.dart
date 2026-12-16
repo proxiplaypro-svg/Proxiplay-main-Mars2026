@@ -128,9 +128,7 @@ class _AppBarJoueurWidgetState extends State<AppBarJoueurWidget> {
                                         ),
                                   ),
                                   Text(
-                                    remainingPart == 1
-                                        ? 'chance'
-                                        : 'chances',
+                                    chanceWord(remainingPart),
                                     style: FlutterFlowTheme.of(context)
                                         .labelMedium
                                         .override(

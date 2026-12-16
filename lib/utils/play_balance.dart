@@ -22,6 +22,10 @@ bool hasNoPlayableParts({
     playablePartsCount(dailyRemaining: dailyRemaining, bonusPart: bonusPart) <=
         0;
 
+/// Mot affiche apres le compteur de la barre du haut : singulier pour 0 et 1
+/// (« 0 chance », « 1 chance »), pluriel a partir de 2.
+String chanceWord(int count) => count > 1 ? 'chances' : 'chance';
+
 /// Libelle court de la barre du haut, vide sans bonus.
 String bonusBadgeLabel(int bonusPart) {
   final bonus = normalizeBonusPart(bonusPart);
