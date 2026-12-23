@@ -41,7 +41,7 @@ class MonthlyChallengeStateViewModel {
       targetDays: (map['targetDays'] as num?)?.toInt() ?? 0,
       prizeTitle: (map['prizeTitle'] as String?) ?? '',
       prizeDescription: (map['prizeDescription'] as String?) ?? '',
-      prizeValue: (map['prizeValue'] as num?)?.toInt() ?? 0,
+      prizeValue: (map['prizeValue'] as num?)?.toDouble() ?? 0,
       imageUrl: (map['imageUrl'] as String?) ?? '',
       merchantName: (map['merchantName'] as String?) ??
           (map['restaurantName'] as String?) ??
@@ -75,7 +75,7 @@ class MonthlyChallengeStateViewModel {
   final int targetDays;
   final String prizeTitle;
   final String prizeDescription;
-  final int prizeValue;
+  final double prizeValue;
   final String imageUrl;
   final String merchantName;
   final String merchantImageUrl;
@@ -126,8 +126,8 @@ class MonthlyChallengeConfigModel {
       prizeDescription: (map['prize_description'] as String?) ??
           (map['prizeDescription'] as String?) ??
           '',
-      prizeValue: (map['prize_value'] as num?)?.toInt() ??
-          (map['prizeValue'] as num?)?.toInt() ??
+      prizeValue: (map['prize_value'] as num?)?.toDouble() ??
+          (map['prizeValue'] as num?)?.toDouble() ??
           0,
       imageUrl: (map['image_url'] as String?) ?? (map['imageUrl'] as String?) ?? '',
       enseigneRef: _readDocumentPath(
@@ -152,7 +152,7 @@ class MonthlyChallengeConfigModel {
   final int targetDays;
   final String prizeTitle;
   final String prizeDescription;
-  final int prizeValue;
+  final double prizeValue;
   final String imageUrl;
   final String enseigneRef;
   final String enseigneName;
@@ -187,7 +187,7 @@ class MonthlyChallengeConfigModel {
     int? targetDays,
     String? prizeTitle,
     String? prizeDescription,
-    int? prizeValue,
+    double? prizeValue,
     String? imageUrl,
     String? enseigneRef,
     String? enseigneName,

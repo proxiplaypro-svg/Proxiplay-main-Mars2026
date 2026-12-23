@@ -91,7 +91,9 @@ class _CampaignMonthlyChallengeAdminPageWidgetState
       _targetDaysController.text = config.targetDays.toString();
       _prizeTitleController.text = config.prizeTitle;
       _prizeDescriptionController.text = config.prizeDescription;
-      _prizeValueController.text = config.prizeValue.toString();
+      _prizeValueController.text = config.prizeValue == config.prizeValue.roundToDouble()
+          ? config.prizeValue.toInt().toString()
+          : config.prizeValue.toStringAsFixed(2).replaceAll('.', ',');
       _imageUrlController.text = config.imageUrl;
       _restaurantRefController.text = config.enseigneRef;
       _restaurantNameController.text = config.enseigneName;
@@ -193,7 +195,8 @@ class _CampaignMonthlyChallengeAdminPageWidgetState
       targetDays: int.tryParse(_targetDaysController.text.trim()) ?? 15,
       prizeTitle: _prizeTitleController.text.trim(),
       prizeDescription: _prizeDescriptionController.text.trim(),
-      prizeValue: int.tryParse(_prizeValueController.text.trim()) ?? 0,
+      prizeValue:
+          double.tryParse(_prizeValueController.text.trim().replaceAll(',', '.')) ?? 0,
       imageUrl: _imageUrlController.text.trim(),
       enseigneRef: _restaurantRefController.text.trim(),
       enseigneName: _restaurantNameController.text.trim(),
@@ -361,9 +364,11 @@ class _CampaignMonthlyChallengeAdminPageWidgetState
                     TextFormField(
                       controller: _prizeValueController,
                       decoration: _inputDecoration('Valeur du lot'),
-                      keyboardType: TextInputType.number,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
                       validator: (value) {
-                        final parsed = int.tryParse((value ?? '').trim());
+                        final parsed = double.tryParse(
+                            (value ?? '').trim().replaceAll(',', '.'));
                         if (parsed == null || parsed < 0) {
                           return 'Nombre invalide';
                         }
