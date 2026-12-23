@@ -40,6 +40,8 @@ Mise à jour : 23/12/2026.
 - [ ] 18. Email au gagnant modifiable depuis l'Admin (deux modèles selon qui remet le lot, email propre à un jeu,
       bouton de test) : partie serveur réintégrée dans la 1.1.5 (PR #3) ; l'Admin est en production depuis le
       11/12/2026. Reste le déploiement des Functions. Précisions ci-dessous.
+- [ ] 19. Rappel de 18h (parties du jour restantes) : cinq textes en rotation au lieu d'un message unique, sans la
+      mention des parties bonus. Développé ; reste le déploiement des Functions. Précisions ci-dessous.
 
 ## 8. Centimes des lots
 
@@ -317,3 +319,25 @@ fonction n'apparaîtra alors ni en suppression ni en création).
 - [ ] Un vrai gain sur un jeu de test : l'email reçu est le modèle du type de lot, ou l'email propre au jeu s'il existe.
 - [ ] Les textes déjà enregistrés dans l'Admin depuis le 11/12/2026 seront utilisés dès le déploiement : les relire
       avant.
+
+## 19. Rappel de 18h : textes en rotation
+
+Constat du 23/12/2026 : le même rappel chaque soir. Depuis le 10/11/2026 (commit `360948e`, dans la 1.1.4), un message
+unique remplaçait les 8 variantes tirées au hasard. Décision du 23/12/2026 : rotation de cinq textes, sans la mention
+des parties bonus (« les gens ont compris »).
+
+| | Titre | Texte |
+|---|---|---|
+| 1 | Il vous reste des parties du jour ! | Jouez-les avant minuit. |
+| 2 | Vos parties du jour expirent à minuit | Il est encore temps de jouer. |
+| 3 | Encore des chances ce soir | Vos parties du jour s'arrêtent à minuit. |
+| 4 | Votre journée ProxiPlay n'est pas finie | Jouez vos parties du jour avant minuit. |
+| 5 | Une dernière tentative aujourd'hui ? | Vos parties du jour ne passent pas minuit. |
+
+- [x] Texte choisi selon la date de Paris : le même pour tous un soir donné, jamais le même deux soirs de suite,
+      cycle de cinq jours. Destinataires, heure (18h Paris) et interrupteur
+      (`app_config/notifications.dailyRemainingChancesReminderEnabled`) inchangés.
+- [x] `firebase/functions/src/share_promo/daily_plays_reminder.ts` et sa version compilée dans `lib/`.
+- [x] Tests : rotation sur 60 jours (passage d'année et 29 février), aucun texte ne parle des bonus, date de Paris ;
+      envoi réel sur émulateur avec le texte du jour.
+- [ ] Après le déploiement : vérifier deux soirs de suite que le texte change.

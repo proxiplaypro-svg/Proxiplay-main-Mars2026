@@ -23,7 +23,10 @@ const {execFileSync} = require("child_process");
 const functionsDir = path.resolve(__dirname, "..");
 const helper = path.join(__dirname, "helpers", "notify_prize_won_email_capture.js");
 const originalIndex = path.join(functionsDir, ".index.original-for-test.tmp.js");
-const originalRef = process.env.PRIZE_EMAIL_ORIGINAL_REF || "origin/release/proxiplay-1.1.5";
+// Handler d'origine : dernier commit de release/proxiplay-1.1.5 AVANT la fusion
+// de cette fonctionnalite (PR #3, 23/12/2026). Une branche ne convient pas :
+// une fois la PR fusionnee, elle contient deja le nouveau handler.
+const originalRef = process.env.PRIZE_EMAIL_ORIGINAL_REF || "f9d7fd24b19036a2dcc07e193e2b6174bee974dd";
 
 const merchantPath = "app_config/prize_winner_email";
 const platformPath = "app_config/prize_winner_email_platform";
