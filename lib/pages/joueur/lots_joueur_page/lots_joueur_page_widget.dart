@@ -1,3 +1,4 @@
+import '/utils/french_plural.dart';
 import '/components/player_gain_card.dart';
 import 'dart:async';
 import '/auth/firebase_auth/auth_util.dart';
@@ -198,12 +199,12 @@ class _LotsJoueurPageWidgetState extends State<LotsJoueurPageWidget> {
         const Icon(Icons.card_giftcard_rounded, color: gainInk, size: 30),
         const SizedBox(height: 10),
         Text(
-            '${items.length} lot${items.length == 1 ? '' : 's'} gagné${items.length == 1 ? '' : 's'}',
+            '${frenchCount(items.length, 'lot')} ${frenchPlural(items.length, 'gagné')}',
             style: const TextStyle(
                 fontSize: 24, fontWeight: FontWeight.w700, color: gainInk)),
         const SizedBox(height: 6),
         Text(
-            '$available à récupérer · $claimed retiré${claimed == 1 ? '' : 's'} · $expired expiré${expired == 1 ? '' : 's'}',
+            '$available à récupérer · $claimed ${frenchPlural(claimed, 'retiré')} · $expired ${frenchPlural(expired, 'expiré')}',
             style: const TextStyle(color: gainInk, height: 1.5)),
         if (available > 0) ...[
           const SizedBox(height: 8),

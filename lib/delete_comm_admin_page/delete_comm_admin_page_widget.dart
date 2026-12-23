@@ -1,3 +1,4 @@
+import '/utils/french_plural.dart';
 import '/backend/backend.dart';
 import '/backend/custom_cloud_functions/custom_cloud_function_response_manager.dart';
 import '/components/custom_nav_bar_admin_widget.dart';
@@ -407,7 +408,7 @@ class _DeleteCommAdminPageWidgetState extends State<DeleteCommAdminPageWidget> {
                                                       MainAxisSize.max,
                                                   children: [
                                                     Text(
-                                                      '${columnCount.toString()} jeux en cours',
+                                                      '${frenchCount(columnCount, 'jeu', 'jeux')} en cours',
                                                       style:
                                                           FlutterFlowTheme.of(
                                                                   context)

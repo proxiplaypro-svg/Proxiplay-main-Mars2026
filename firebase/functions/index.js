@@ -1329,9 +1329,10 @@ async function queueFollowedGameEndingSoonNotifications(gameDoc, config) {
       }
 
       // ===== CRÉER NOTIFICATION via FF_PUSH_NOTIFICATIONS =====
+      const delayText = formatEndingSoonDelay(daysBefore);
       const notificationBody = useCityFilter && enseigneCity
-        ? `${gameName} chez ${enseigneName} se termine dans ${daysBefore} jours.`
-        : `${gameName} se termine dans ${daysBefore} jours.`;
+        ? `${gameName} chez ${enseigneName} se termine dans ${delayText}.`
+        : `${gameName} se termine dans ${delayText}.`;
 
       const queuedNow = await queueUserScopedPushNotification({
         docId: `game_ending_${gameId}_${userUid}_${Date.now()}`,
@@ -5953,7 +5954,15 @@ exports.adminSendPrizeWinnerEmailTest = functions
       sendEmailNotification(createSmtpMailer(), to, subject, body),
   }));
 
+// « 1 jour », « 3 jours » (singulier pour 0 et 1) pour la notification de
+// fin d'un jeu suivi.
+function formatEndingSoonDelay(daysBefore) {
+  const days = Number(daysBefore);
+  return `${daysBefore} ${days >= 2 ? "jours" : "jour"}`;
+}
+
 exports._testHelpers = {
+  formatEndingSoonDelay,
   acquireMerchantEmailSendRight,
   markMerchantEmailSent,
   markMerchantEmailFailed,

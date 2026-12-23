@@ -1,3 +1,4 @@
+import '/utils/french_plural.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/app_styles.dart';
 import '/models/monthly_challenge_models.dart';
@@ -158,7 +159,7 @@ Future<void> showMonthlyChallengeDetails(
                 ),
                 const SizedBox(height: 6.0),
                 Text(
-                  'Jouez ${state.targetDays} jours différents pour participer au tirage.',
+                  'Jouez ${frenchCount(state.targetDays, 'jour')} ${frenchPlural(state.targetDays, 'différent')} pour participer au tirage.',
                   style: theme.bodySmall.override(
                     font: GoogleFonts.inter(fontWeight: FontWeight.w500),
                     color: const Color(0xFF5C627A),
@@ -178,7 +179,7 @@ Future<void> showMonthlyChallengeDetails(
                   const SizedBox(height: 16.0),
                 ] else ...[
                   Text(
-                    '${state.activeDaysCount} / ${state.targetDays} jours',
+                    '${state.activeDaysCount} / ${frenchCount(state.targetDays, 'jour')}',
                     style: theme.bodyMedium.override(
                       font: GoogleFonts.interTight(fontWeight: FontWeight.w800),
                       color: const Color(0xFF2C2F5B),

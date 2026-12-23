@@ -1,3 +1,4 @@
+import '/utils/french_plural.dart';
 import '/components/winner_email_text.dart';
 import '/components/winner_contact_information_card.dart';
 import '/utils/merchant_game_visibility.dart';
@@ -743,7 +744,7 @@ class _JeuDetailCommercantPageWidgetState
         final presentation = (prize['presentation'] ?? '').toString().trim();
         final count = (prize['count'] ?? '').toString().trim();
         final parts = <String>[
-          if (count.isNotEmpty) '$count lot${count == '1' ? '' : 's'}',
+          if (count.isNotEmpty) '$count ${frenchPlural(int.tryParse(count) ?? 2, 'lot')}',
           if (presentation.isNotEmpty) presentation,
         ];
 

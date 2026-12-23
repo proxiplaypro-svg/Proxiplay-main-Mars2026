@@ -1,3 +1,4 @@
+import '/utils/french_plural.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/models/monthly_challenge_models.dart';
@@ -78,7 +79,7 @@ class _MonthlyChallengeStatsAdminPageWidgetState
   }
 
   String _formatAverage(double value, int targetDays) {
-    return '${value.toStringAsFixed(1).replaceAll('.', ',')} / $targetDays jours';
+    return '${value.toStringAsFixed(1).replaceAll('.', ',')} / ${frenchCount(targetDays, 'jour')}';
   }
 
   Future<void> _runDraw() async {
@@ -249,7 +250,7 @@ class _MonthlyChallengeStatsAdminPageWidgetState
           const SizedBox(height: 8.0),
           Text(
             'Moyenne: ${_formatAverage(stats.averageActiveDays, stats.config.targetDays)}'
-            '${stats.medianActiveDays > 0 ? '  •  Mediane: ${stats.medianActiveDays.toStringAsFixed(1).replaceAll('.', ',')} jours' : ''}',
+            '${stats.medianActiveDays > 0 ? '  •  Mediane: ${stats.medianActiveDays.toStringAsFixed(1).replaceAll('.', ',')} ${frenchPlural(stats.medianActiveDays, 'jour')}' : ''}',
             style: theme.bodyMedium,
           ),
           const SizedBox(height: 16.0),
@@ -268,7 +269,7 @@ class _MonthlyChallengeStatsAdminPageWidgetState
                     SizedBox(
                       width: 84.0,
                       child: Text(
-                        '${bucket.label} jours',
+                        dayBucketLabel(bucket.label),
                         style: theme.bodyMedium.override(
                           font: GoogleFonts.inter(fontWeight: FontWeight.w600),
                           letterSpacing: 0.0,
