@@ -91,6 +91,10 @@ class GamesRecord extends FirestoreRecord {
   AccessMode get accessMode => _accessMode ?? AccessMode.public;
   bool hasAccessMode() => _accessMode != null;
 
+  // "shown_in_store" field (1.1.5) : déclaré par le commerçant, écrit par le
+  // serveur seul (setGameShownInStore). Absent = non.
+  bool get shownInStore => snapshotData['shown_in_store'] == true;
+
   // "animation_id" field.
   String? _animationId;
   String get animationId => _animationId ?? '';

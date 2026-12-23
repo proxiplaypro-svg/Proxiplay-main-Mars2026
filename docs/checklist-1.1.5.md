@@ -60,6 +60,32 @@ Mise à jour : 23/12/2026.
       11/12/2026. Reste le déploiement des Functions. Précisions ci-dessous.
 - [ ] 19. Rappel de 18h (parties du jour restantes) : cinq textes en rotation au lieu d'un message unique, sans la
       mention des parties bonus. Développé ; reste le déploiement des Functions. Précisions ci-dessous.
+- [ ] 20. « Jeu affiché en boutique » : interrupteur oui/non du commerçant sur la fiche de son jeu, mention côté
+      joueur (sauf jeu « QR uniquement »), invitation à imprimer l'affiche après la création d'un jeu. Développé le
+      23/12/2026, tests automatiques validés. Reste : déploiement des Functions (`setGameShownInStore`), Admin, essais
+      sur téléphone. Précisions ci-dessous.
+
+## 20. Jeu affiché en boutique
+
+Décisions du 23/12/2026 : interrupteur seul (déclaration du commerçant, non vérifiée), texte joueur ci-dessous, aucune
+mention pour un jeu « QR uniquement », et invitation à imprimer l'affiche après la création.
+
+- [x] Champ `shown_in_store` (booléen, absent = non) écrit par le serveur seul : Cloud Function `setGameShownInStore`,
+      mêmes droits que la génération du QR (commerçant propriétaire d'une boutique non gérée par l'Admin, ou admin).
+      Aucune règle Firestore modifiée.
+- [x] Commerçant : interrupteur « Jeu affiché en boutique » Oui / Non sur la fiche d'un jeu en cours ; retour à
+      l'ancienne valeur si l'enregistrement échoue.
+- [x] Joueur : sur la fiche du jeu, « Ce jeu est affiché en boutique : scannez son QR code sur place pour une chance
+      supplémentaire par jour. » Jamais pour un jeu « QR uniquement ».
+- [x] Après la création d'un jeu : « Jeu créé ! », « Imprimez l'affiche de votre jeu et posez-la en boutique »,
+      boutons « Plus tard » / « Imprimer l'affiche » (écran de l'affiche existant).
+- [ ] Admin : voir et corriger l'état (PR séparée).
+- [ ] Déployer les Functions avant de publier l'application : sans `setGameShownInStore`, l'interrupteur échoue et
+      revient à « Non ».
+- [ ] Essais sur téléphone : interrupteur oui puis non ; mention visible côté joueur ; jeu QR uniquement sans mention ;
+      fenêtre après création et ouverture de l'affiche.
+
+Tests : `firebase/functions/test/game_shown_in_store.test.js` (émulateur, 4) et `test/game_shown_in_store_test.dart` (7).
 
 ## Bilan des points 1 à 12 (vérification du code, 23/12/2026)
 

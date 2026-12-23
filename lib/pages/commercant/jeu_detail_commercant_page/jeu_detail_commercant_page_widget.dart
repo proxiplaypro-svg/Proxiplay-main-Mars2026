@@ -8,6 +8,7 @@ import '/backend/backend.dart';
 import '/backend/schema/enums/enums.dart';
 import '/components/custom_nav_bar_commercant2_widget.dart';
 import '/components/game_qr_code_card_widget.dart';
+import '/components/shown_in_store_switch_card.dart';
 import '/flutter_flow/flutter_flow_icon_button.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
@@ -1271,6 +1272,12 @@ class _JeuDetailCommercantPageWidgetState
                             const SizedBox(height: 16.0),
                             _buildGameInformationCard(game),
                             const SizedBox(height: 16.0),
+                            // 1.1.5 : jeu en cours seulement.
+                            if (game.endDate == null ||
+                                game.endDate!.isAfter(DateTime.now())) ...[
+                              ShownInStoreSwitchCard(game: game),
+                              const SizedBox(height: 16.0),
+                            ],
                             if (canManageFinishedMerchantGame(game)) ...[
                               _buildManagementActionsCard(game),
                               const SizedBox(height: 16.0),
