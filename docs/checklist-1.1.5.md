@@ -38,7 +38,8 @@ Mise à jour : 23/12/2026.
       tirage effectué. Respecter le masquage Admin,
       supprimer le délai automatique de 14 jours, ne considérer que le dernier jeu tiré sans faire réapparaître
       les anciens jeux masqués et corriger la prise en compte du masquage lors du rafraîchissement de l'accueil.
-      Admin en production ; application à développer. Précisions ci-dessous.
+      Admin en production ; application développée le 23/12/2026, tests automatiques validés. Reste : essais sur
+      téléphone. Précisions ci-dessous.
 - [ ] 14. Corriger le singulier et le pluriel du compteur de chances (« 0 chance », « 1 chance », « 2 chances ») et des
       autres compteurs de l'application. Précisions ci-dessous.
       Compteur de chances : développé, tests automatiques et émulateur validés. Validation sur téléphone physique : en
@@ -116,40 +117,46 @@ Pour le défi d'assiduité, le serveur et l'Admin acceptent déjà les centimes.
 
 Aucune Cloud Function ni règle Firestore à déployer. Le masquage agit déjà sur la 1.1.4.
 
-### Application : à développer
+### Application : développée le 23/12/2026
 
 Fichier : `lib/pages/joueur/home_joueur_page/home_joueur_page_widget.dart`
 
-- [ ] L'emplacement dépend du statut réel de la campagne (`status` et `draw_status`), jamais d'une date ni d'un
+- [x] L'emplacement dépend du statut réel de la campagne (`status` et `draw_status`), jamais d'une date ni d'un
       réglage séparé.
-- [ ] Jeu actif : emplacement prioritaire actuel inchangé.
-- [ ] Nouvelle campagne activée, à la main ou automatiquement : retour automatique à l'emplacement prioritaire.
-- [ ] Tirage effectué, jeu terminé et visible : la rubrique complète passe juste après « JEUX TERMINÉS »,
+- [x] Jeu actif : emplacement prioritaire actuel inchangé.
+- [x] Nouvelle campagne activée, à la main ou automatiquement : retour automatique à l'emplacement prioritaire.
+- [x] Tirage effectué, jeu terminé et visible : la rubrique complète passe juste après « JEUX TERMINÉS »,
       avant le parrainage commerçant (`_buildMerchantReferralZone`) et le bandeau publicitaire
       (`_buildAdHomeReferralBannerZone`). Sur l'accueil filtré par valeur de lot (`prize_value_filtered`), sans
       « JEUX TERMINÉS » : après la dernière rubrique de jeux, avant ces deux mêmes bandeaux.
-- [ ] Rubrique terminée : conserver le visuel du lot, le nom du gagnant et le message « Le tirage a eu lieu, merci
+- [x] Rubrique terminée : conserver le visuel du lot, le nom du gagnant et le message « Le tirage a eu lieu, merci
       à tous les parrains ! ».
-- [ ] Ne pas modifier l'ordre des autres rubriques.
-- [ ] Jeu masqué (`ended_hidden`) : aucun affichage, aucun espace vide.
-- [ ] Supprimer `_drawnReferralGameDisplayDays` et la disparition après 14 jours.
-- [ ] Ne considérer que **le dernier jeu tiré** : requête sur `draw_status == 'completed'` seul, tri par
-      `drawn_at`, puis affichage seulement si son `status` est `ended`. En gardant le filtre sur `ended`,
+- [x] Ne pas modifier l'ordre des autres rubriques.
+- [x] Jeu masqué (`ended_hidden`) : aucun affichage, aucun espace vide.
+- [x] Supprimer `_drawnReferralGameDisplayDays` et la disparition après 14 jours.
+- [x] Ne considérer que **le dernier jeu tiré** : requête sur `status` dans (`ended`, `ended_hidden`), tri par
+      `drawn_at`, puis affichage seulement si son `status` est `ended` et son `draw_status` `completed` (un dernier
+      jeu clos sans ticket n'affiche rien non plus). En gardant le filtre sur `ended`,
       masquer le dernier jeu ferait réapparaître un ancien jeu (le jeu « test » tiré le 30/10/2026).
-- [ ] Un jeu actif remplace le jeu terminé : jamais les deux à la fois.
-- [ ] Une seule écoute de `_activeReferralGamesStream` pour les deux emplacements : un second
+- [x] Un jeu actif remplace le jeu terminé : jamais les deux à la fois.
+- [x] Une seule écoute de `_activeReferralGamesStream` pour les deux emplacements : un second
       StreamBuilder sur ce flux resterait en attente.
-- [ ] Remettre `_lastDrawnReferralGameFuture` à null dans `_refreshHomeContent` : aujourd'hui, tirer pour
+- [x] Remettre `_lastDrawnReferralGameFuture` à null dans `_refreshHomeContent` : aujourd'hui, tirer pour
       rafraîchir ne prend pas en compte un masquage.
-- [ ] Invité : toujours aucune requête sur `referral_games`.
+- [x] Invité : toujours aucune requête sur `referral_games`.
 
 ### Tests
 
-- [ ] Adapter `test/home_joueur_referral_section_source_test.dart` et
+- [x] Adapter `test/home_joueur_referral_section_source_test.dart` et
       `test/home_joueur_stream_sharing_source_test.dart` (ordre des rubriques, flux unique).
 - [ ] Sur appareil : actif ; terminé visible ; terminé visible tiré depuis plus de 14 jours ; masqué ;
       réaffiché ; passage d'actif à tiré (la rubrique descend) ; dernier jeu masqué avec un ancien jeu visible ; nouveau jeu activé après un masquage.
 - [ ] Gagnant d'un jeu masqué : le lot reste dans « Mes lots » et peut être retiré.
+
+Développé : `lib/utils/referral_game_home_slot.dart` (choix du jeu tiré), `_buildReferralGamesZone` (jeu actif),
+`_buildDrawnReferralGameZone` (jeu tiré), `_listenActiveReferralGames` (écoute unique). Tests :
+`test/referral_game_home_slot_test.dart` et les tests de source de l'accueil. L'accueil des mineurs n'affiche toujours
+aucune rubrique du jeu du parrainage.
 
 ### Avant publication
 
