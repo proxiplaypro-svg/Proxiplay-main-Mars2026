@@ -6,7 +6,8 @@ Mise à jour : 23/12/2026.
 ## Vue d'ensemble
 
 - [ ] 1. Améliorer le message incitant à scanner les QR codes en boutique.
-      Développé le 23/12/2026 : 5 messages ajoutés aux 3 existants (8 en rotation). Reste : essai sur téléphone.
+      Développé le 23/12/2026 : 5 messages ajoutés aux 3 existants (8 en rotation), volontairement vagues : ils
+      n'annoncent ni QR code ni chance supplémentaire, le QR n'étant pas toujours affiché. Reste : essai sur téléphone.
 - [x] 2. Permettre une tentative supplémentaire en boutique via les QR codes existants.
       En ligne (confirmé le 23/12/2026) ; dans le code depuis le 25/10/2026, avec tests.
 - [x] 3. Rendre les notifications push cliquables.

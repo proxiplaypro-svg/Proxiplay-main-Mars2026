@@ -29,10 +29,10 @@ void main() {
       'Un QR code en boutique, une chance en plus !',
       'Et si vous découvriez de nouveaux commerces ?',
       'Un petit tour chez vos commerçants ?',
-      'Le QR code de la boutique cache une chance de plus.',
-      'Votre prochaine chance vous attend en vitrine.',
-      'Scannez en boutique, retentez votre chance !',
-      'Passez en boutique : une chance de plus vous y attend.',
+      'Et si vous passiez voir vos commerçants ?',
+      'Vos commerçants de quartier vous attendent.',
+      'Une petite balade en ville, ça vous dit ?',
+      'Poussez la porte d’une boutique près de chez vous.',
     ]);
     expect(kPartnerPlayMessages.toSet().length, kPartnerPlayMessages.length);
     for (final message in kPartnerPlayMessages) {
