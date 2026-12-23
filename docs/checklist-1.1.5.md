@@ -36,7 +36,8 @@ Mise à jour : 23/12/2026.
 - [ ] 13. Placer la rubrique « Le jeu du parrainage » selon le statut réel de la campagne : emplacement actuel si elle
       est active, juste après « Jeux terminés » et avant les bandeaux parrainage commerçant et publicité, une fois le
       tirage effectué. Respecter le masquage Admin,
-      supprimer le délai automatique de 14 jours, ne considérer que le dernier jeu tiré sans faire réapparaître
+      conserver la disparition 14 jours après le tirage (décision du 23/12/2026), griser l'image du jeu terminé,
+      ne considérer que le dernier jeu tiré sans faire réapparaître
       les anciens jeux masqués et corriger la prise en compte du masquage lors du rafraîchissement de l'accueil.
       Admin en production ; application développée le 23/12/2026, tests automatiques validés. Reste : essais sur
       téléphone. Précisions ci-dessous.
@@ -133,7 +134,8 @@ Fichier : `lib/pages/joueur/home_joueur_page/home_joueur_page_widget.dart`
       à tous les parrains ! ».
 - [x] Ne pas modifier l'ordre des autres rubriques.
 - [x] Jeu masqué (`ended_hidden`) : aucun affichage, aucun espace vide.
-- [x] Supprimer `_drawnReferralGameDisplayDays` et la disparition après 14 jours.
+- [x] Disparition 14 jours après le tirage conservée (décision du 23/12/2026, `kDrawnReferralGameDisplayDays`).
+- [x] Image du jeu terminé grisée, comme les autres jeux terminés (décision du 23/12/2026).
 - [x] Ne considérer que **le dernier jeu tiré** : requête sur `status` dans (`ended`, `ended_hidden`), tri par
       `drawn_at`, puis affichage seulement si son `status` est `ended` et son `draw_status` `completed` (un dernier
       jeu clos sans ticket n'affiche rien non plus). En gardant le filtre sur `ended`,
@@ -149,7 +151,7 @@ Fichier : `lib/pages/joueur/home_joueur_page/home_joueur_page_widget.dart`
 
 - [x] Adapter `test/home_joueur_referral_section_source_test.dart` et
       `test/home_joueur_stream_sharing_source_test.dart` (ordre des rubriques, flux unique).
-- [ ] Sur appareil : actif ; terminé visible ; terminé visible tiré depuis plus de 14 jours ; masqué ;
+- [ ] Sur appareil : actif ; terminé visible et grisé ; terminé tiré depuis plus de 14 jours (disparu) ; masqué ;
       réaffiché ; passage d'actif à tiré (la rubrique descend) ; dernier jeu masqué avec un ancien jeu visible ; nouveau jeu activé après un masquage.
 - [ ] Gagnant d'un jeu masqué : le lot reste dans « Mes lots » et peut être retiré.
 
@@ -160,8 +162,7 @@ aucune rubrique du jeu du parrainage.
 
 ### Avant publication
 
-- [ ] Vérifier que le jeu du Grand Morien est toujours dans l'état voulu (masqué depuis le 14/12/2026) : sans la limite
-      de 14 jours, un jeu réaffiché reste visible sans limite de durée.
+- [ ] Vérifier que le jeu du Grand Morien est toujours dans l'état voulu (masqué depuis le 14/12/2026).
 
 ## 14. Singulier et pluriel des compteurs
 

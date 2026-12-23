@@ -73,10 +73,9 @@ void main() {
     expect(zone, contains("'Letirageaeulieu,mercià touslesparrains\\u00A0!'".replaceAll(' ', '')));
     // Public projection only (first name and city), never users/{winner}.
     expect(compact, contains('winnerLabel:awaitfetchReferralGameWinnerLabel(last.id)'));
-    // No 14-day limit any more; the last terminated game only.
-    expect(compact, isNot(contains('_drawnReferralGameDisplayDays')));
+    // The last terminated game only, 14 days after its draw.
     expect(compact, contains(".where('status',whereIn:kTerminatedReferralGameStatuses)"));
-    expect(compact, contains('pickLastDrawnReferralGame(snapshot.docs)'));
+    expect(compact, contains('pickLastDrawnReferralGame(snapshot.docs,now:DateTime.now())'));
   });
 
   test('one listener of _activeReferralGamesStream, cancelled on dispose', () {

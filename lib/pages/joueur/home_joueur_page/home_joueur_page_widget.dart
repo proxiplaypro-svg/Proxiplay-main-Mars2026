@@ -609,8 +609,8 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     );
   }
 
-  /// Le dernier jeu de parrainage tiré, avec son gagnant, sans limite de
-  /// durée (1.1.5, point 13). Seul le dernier tiré compte : s'il est masqué
+  /// Le dernier jeu de parrainage tiré, avec son gagnant, pendant 14 jours
+  /// après le tirage (1.1.5, point 13). Seul le dernier tiré compte : s'il est masqué
   /// depuis l'Admin (`ended_hidden`), rien n'est affiché, et un ancien jeu
   /// tiré ne réapparaît jamais. Filtre d'égalité seul (pas d'index composé) ;
   /// les jeux de parrainage sont peu nombreux.
@@ -621,7 +621,8 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
           .collection('referral_games')
           .where('status', whereIn: kTerminatedReferralGameStatuses)
           .get();
-      final last = pickLastDrawnReferralGame(snapshot.docs);
+      final last = pickLastDrawnReferralGame(snapshot.docs,
+          now: DateTime.now());
       if (last == null) {
         return null;
       }
