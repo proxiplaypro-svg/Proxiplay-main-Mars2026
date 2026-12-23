@@ -1,4 +1,5 @@
 ﻿import '/auth/firebase_auth/auth_util.dart';
+import '/utils/game_shown_in_store.dart';
 import '/backend/backend.dart';
 import '/backend/firebase_storage/storage.dart';
 import '/backend/schema/enums/enums.dart';
@@ -997,9 +998,9 @@ class _AddGameCommercantPageWidgetState
       builder: (dialogContext) {
         return WebViewAware(
           child: AlertDialog(
-            title: const Text('Jeu créé'),
+            title: const Text('Jeu créé !'),
             content: const Text(
-              'Votre jeu est prêt. Voulez-vous le partager maintenant ?',
+              kPrintPosterAfterCreation,
             ),
             actions: [
               TextButton(
@@ -1008,8 +1009,8 @@ class _AddGameCommercantPageWidgetState
               ),
               FilledButton.icon(
                 onPressed: () => Navigator.pop(dialogContext, true),
-                icon: const Icon(Icons.share_rounded),
-                label: const Text('Partager maintenant'),
+                icon: const Icon(Icons.print_rounded),
+                label: const Text('Imprimer l’affiche'),
               ),
             ],
           ),

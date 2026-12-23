@@ -7,6 +7,8 @@ import 'dart:async';
 import '/auth/firebase_auth/auth_util.dart';
 import '/backend/backend.dart';
 import '/utils/play_balance.dart';
+import '/utils/game_shown_in_store.dart';
+import '/components/shown_in_store_notice.dart';
 import '/components/out_of_plays_popup_dialog.dart';
 import '/backend/custom_cloud_functions/custom_cloud_function_response_manager.dart';
 import '/backend/schema/enums/enums.dart';
@@ -3309,6 +3311,12 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                         return Container();
                                                       },
                                                     ),
+                                                    if (shouldShowShownInStoreNotice(
+                                                        shownInStore:
+                                                            gameDoc.shownInStore,
+                                                        accessMode:
+                                                            gameDoc.accessMode))
+                                                      const ShownInStoreNotice(),
                                                     if (shouldShowMainPrize)
                                                       _buildYourTicketsCard(
                                                           detailBodyStyle),
@@ -3598,6 +3606,12 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
                                                         ),
                                                       ),
                                                     ),
+                                                    if (shouldShowShownInStoreNotice(
+                                                        shownInStore:
+                                                            gameDoc.shownInStore,
+                                                        accessMode:
+                                                            gameDoc.accessMode))
+                                                      const ShownInStoreNotice(),
                                                     if (shouldShowMainPrize)
                                                       _buildYourTicketsCard(
                                                           detailBodyStyle),
