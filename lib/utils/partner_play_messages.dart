@@ -10,6 +10,11 @@ const List<String> kPartnerPlayMessages = [
   'Et si vous alliez faire les boutiques ?',
   'Un QR code en boutique, une chance en plus !',
   'Et si vous découvriez de nouveaux commerces ?',
+  'Un petit tour chez vos commerçants ?',
+  'Et si vous passiez voir vos commerçants ?',
+  'Vos commerçants de quartier vous attendent.',
+  'Une petite balade en ville, ça vous dit ?',
+  'Poussez la porte d’une boutique près de chez vous.',
 ];
 
 /// About one losing scratch out of [kPartnerPlayMessageOneIn].

@@ -46,6 +46,16 @@ function normalizeNumber(value, fallback = 0) {
   return Number.isFinite(parsed) ? Math.trunc(parsed) : fallback;
 }
 
+// Valeur du lot en euros, centimes conserves (11.9 reste 11.9) : arrondi
+// au centime, jamais negative.
+function normalizePrizeValue(value) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return 0;
+  }
+  return Math.round(parsed * 100) / 100;
+}
+
 function toTimestamp(value) {
   if (!value) {
     return null;
@@ -212,7 +222,7 @@ function normalizeMonthlyChallengeConfig(raw) {
     prize_description: getTrimmedString(
       raw?.prize_description ?? raw?.prizeDescription,
     ),
-    prize_value: normalizeNumber(raw?.prize_value ?? raw?.prizeValue, 0),
+    prize_value: normalizePrizeValue(raw?.prize_value ?? raw?.prizeValue),
     image_url: getTrimmedString(raw?.image_url ?? raw?.imageUrl),
     enseigne_ref: enseigneRef,
     enseigne_name: getTrimmedString(

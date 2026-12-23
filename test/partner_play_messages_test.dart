@@ -22,13 +22,19 @@ class _FixedRandom implements Random {
 
 void main() {
   test(
-      'exactly the three validated shop QR invitations, without unlimited promise',
+      'exactly the eight validated shop QR invitations, without unlimited promise',
       () {
     expect(kPartnerPlayMessages, [
       'Et si vous alliez faire les boutiques ?',
       'Un QR code en boutique, une chance en plus !',
       'Et si vous découvriez de nouveaux commerces ?',
+      'Un petit tour chez vos commerçants ?',
+      'Et si vous passiez voir vos commerçants ?',
+      'Vos commerçants de quartier vous attendent.',
+      'Une petite balade en ville, ça vous dit ?',
+      'Poussez la porte d’une boutique près de chez vous.',
     ]);
+    expect(kPartnerPlayMessages.toSet().length, kPartnerPlayMessages.length);
     for (final message in kPartnerPlayMessages) {
       final lower = message.toLowerCase();
       expect(lower, isNot(contains('illimit')));
@@ -39,8 +45,10 @@ void main() {
   test('a last index stored by an older version never blocks a message', () {
     final random = Random(11);
     for (var i = 0; i < 200; i++) {
-      final index = pickPartnerPlayMessageIndex(random, lastIndex: 4);
-      if (index != null) expect(index, inInclusiveRange(0, 2));
+      final index = pickPartnerPlayMessageIndex(random, lastIndex: 99);
+      if (index != null) {
+        expect(index, inInclusiveRange(0, kPartnerPlayMessages.length - 1));
+      }
     }
   });
 
@@ -82,7 +90,7 @@ void main() {
         last = index;
       }
     }
-    expect(seen, {0, 1, 2});
+    expect(seen, {for (var i = 0; i < kPartnerPlayMessages.length; i++) i});
   });
 
   test('local USB override always selects a validated message', () {

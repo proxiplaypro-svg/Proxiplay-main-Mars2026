@@ -35,9 +35,15 @@ String formatChallengeShortDate(DateTime date, {bool withYear = false}) {
   return withYear ? '${date.day} $month ${date.year}' : '${date.day} $month';
 }
 
-String formatChallengePrizeValue(int value) {
-  if (value <= 0) return '';
-  return '$value €';
+/// Valeur du lot en euros, centimes compris : 50 → « 50 € »,
+/// 11.9 → « 11,90 € ». Arrondi au centime ; 0 ou moins → chaîne vide.
+String formatChallengePrizeValue(num value) {
+  final cents = (value * 100).round();
+  if (cents <= 0) return '';
+  final euros = cents ~/ 100;
+  final rest = cents % 100;
+  if (rest == 0) return '$euros €';
+  return '$euros,${rest.toString().padLeft(2, '0')} €';
 }
 
 bool isMerchantChallenge(MonthlyChallengeStateViewModel state) {

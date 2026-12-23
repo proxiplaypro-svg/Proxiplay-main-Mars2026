@@ -183,6 +183,17 @@ test.beforeEach(async () => {
   await clearFirestore();
 });
 
+test("valeur du lot : les centimes sont conservés (point 8 de la 1.1.5)", () => {
+  const base = {month: "2026-09", target_days: 1};
+  assert.equal(normalizeMonthlyChallengeConfig({...base, prize_value: 11.9}).prize_value, 11.9);
+  assert.equal(normalizeMonthlyChallengeConfig({...base, prize_value: "24.5"}).prize_value, 24.5);
+  assert.equal(normalizeMonthlyChallengeConfig({...base, prizeValue: 19.999}).prize_value, 20);
+  assert.equal(normalizeMonthlyChallengeConfig({...base, prize_value: 120}).prize_value, 120);
+  assert.equal(normalizeMonthlyChallengeConfig({...base, prize_value: -5}).prize_value, 0);
+  assert.equal(normalizeMonthlyChallengeConfig({...base, prize_value: "abc"}).prize_value, 0);
+  assert.equal(normalizeMonthlyChallengeConfig(base).prize_value, 0);
+});
+
 test("config legacy month-only conserve month et draw_date", () => {
   const config = normalizeMonthlyChallengeConfig({
     month: "2026-09",
