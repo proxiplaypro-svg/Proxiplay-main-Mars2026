@@ -17,7 +17,9 @@ const {
   selectPlayersGroupTokens,
 } = require('../push_target_groups');
 const {
-  kDailyPlaysReminderMessage,
+  kDailyPlaysReminderVariants,
+  dailyPlaysReminderMessageFor,
+  getParisDateKey,
   shouldRemindDailyPlays,
 } = require('../lib/share_promo/daily_plays_reminder');
 const {kParticipationBonusMessage} = require('../play_balance');
@@ -143,10 +145,29 @@ test('l envoi Players lit le role dans le profil, pas dans le jeton', () => {
   assert.ok(!branch.includes('user_role'));
 });
 
-test('rappel quotidien : texte qui distingue parties du jour et parties bonus', () => {
-  assert.equal(kDailyPlaysReminderMessage.title, 'Il vous reste des parties du jour !');
-  assert.equal(kDailyPlaysReminderMessage.body,
-    'Jouez-les avant minuit. Vos parties bonus, elles, sont conservées.');
+test('rappel quotidien : cinq textes en rotation, jamais le même deux soirs de suite, sans les bonus', () => {
+  assert.equal(kDailyPlaysReminderVariants.length, 5);
+  assert.deepEqual(kDailyPlaysReminderVariants[0],
+    {title: 'Il vous reste des parties du jour !', body: 'Jouez-les avant minuit.'});
+  for (const {title, body} of kDailyPlaysReminderVariants) {
+    assert.ok(title && body);
+    assert.doesNotMatch(`${title} ${body}`, /bonus/i);
+  }
+  // 60 jours consécutifs, passage d'année et 29 février compris.
+  const seen = new Set();
+  let previous = null;
+  for (let i = 0; i < 60; i += 1) {
+    const dateKey = new Date(Date.UTC(2027, 11, 15 + i)).toISOString().slice(0, 10);
+    const message = dailyPlaysReminderMessageFor(dateKey);
+    assert.ok(kDailyPlaysReminderVariants.includes(message), dateKey);
+    assert.notEqual(message, previous, dateKey);
+    previous = message;
+    seen.add(message);
+  }
+  assert.equal(seen.size, 5);
+  assert.equal(dailyPlaysReminderMessageFor('2028-02-29'), dailyPlaysReminderMessageFor('2028-03-05'));
+  // Date de Paris : 23h30 UTC le 31/12 est déjà le 1er janvier à Paris.
+  assert.equal(getParisDateKey(new Date('2026-12-31T23:30:00Z')), '2027-01-01');
   assert.equal(shouldRemindDailyPlays({user_role: 'joueur', remaining_part: 2}), true);
   assert.equal(shouldRemindDailyPlays({remaining_part: 1}), true);
   for (const user of [
@@ -175,8 +196,9 @@ test('rappel quotidien : seuls les joueurs avec des parties du jour le recoivent
   const sent = await db.collection('ff_push_notifications').get();
   assert.deepEqual(sent.docs.map((doc) => doc.data().user_refs), ['users/player']);
   const push = sent.docs[0].data();
-  assert.equal(push.notification_title, kDailyPlaysReminderMessage.title);
-  assert.equal(push.notification_text, kDailyPlaysReminderMessage.body);
+  const expected = dailyPlaysReminderMessageFor(getParisDateKey());
+  assert.equal(push.notification_title, expected.title);
+  assert.equal(push.notification_text, expected.body);
   await Promise.all(sent.docs.map((doc) => doc.ref.delete()));
   await db.doc('users/bonusOnly').delete();
 });

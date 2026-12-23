@@ -33,20 +33,30 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.remindUsersWithRemainingDailyPlays = exports.kDailyPlaysReminderMessage = void 0;
+exports.remindUsersWithRemainingDailyPlays = exports.kDailyPlaysReminderVariants = void 0;
+exports.dailyPlaysReminderMessageFor = dailyPlaysReminderMessageFor;
 exports.shouldRemindDailyPlays = shouldRemindDailyPlays;
+exports.getParisDateKey = getParisDateKey;
 const admin = __importStar(require("firebase-admin"));
 const functions = __importStar(require("firebase-functions"));
 const firestore_1 = require("./firestore");
 const kNotificationsConfigPath = 'app_config/notifications';
 const kDailyPlaysReminderPageSize = 300;
-// Rappel unique (1.1.4) : distingue les parties du jour, perdues a minuit,
-// des parties bonus, conservees (bonus_part). Envoye seulement aux joueurs
-// qui ont encore des parties du jour (requete remaining_part > 0).
-exports.kDailyPlaysReminderMessage = Object.freeze({
-    title: 'Il vous reste des parties du jour !',
-    body: 'Jouez-les avant minuit. Vos parties bonus, elles, sont conservées.',
-});
+exports.kDailyPlaysReminderVariants = Object.freeze([
+    Object.freeze({ title: 'Il vous reste des parties du jour !', body: 'Jouez-les avant minuit.' }),
+    Object.freeze({ title: 'Vos parties du jour expirent à minuit', body: 'Il est encore temps de jouer.' }),
+    Object.freeze({ title: 'Encore des chances ce soir', body: "Vos parties du jour s'arrêtent à minuit." }),
+    Object.freeze({ title: "Votre journée ProxiPlay n'est pas finie", body: 'Jouez vos parties du jour avant minuit.' }),
+    Object.freeze({ title: "Une dernière tentative aujourd'hui ?", body: 'Vos parties du jour ne passent pas minuit.' }),
+]);
+// "AAAA-MM-JJ" (date de Paris) -> variante du jour. Deux jours consecutifs
+// donnent deux variantes differentes ; le cycle recommence tous les 5 jours.
+function dailyPlaysReminderMessageFor(dateKey) {
+    const [year, month, day] = dateKey.split('-').map(Number);
+    const dayNumber = Math.floor(Date.UTC(year, month - 1, day) / 86400000);
+    const count = exports.kDailyPlaysReminderVariants.length;
+    return exports.kDailyPlaysReminderVariants[((dayNumber % count) + count) % count];
+}
 // Comptes sans parties a jouer : jamais relances.
 function shouldRemindDailyPlays(userData) {
     const remainingPart = Number(userData?.remaining_part);
@@ -87,6 +97,7 @@ exports.remindUsersWithRemainingDailyPlays = functions
         return null;
     }
     const dateKey = getParisDateKey();
+    const message = dailyPlaysReminderMessageFor(dateKey);
     let lastDocSnapshot = null;
     let pageCount = 0;
     let scanned = 0;
@@ -120,8 +131,8 @@ exports.remindUsersWithRemainingDailyPlays = functions
             try {
                 await (0, firestore_1.queueUserPushNotification)({
                     docId: `daily_remaining_plays_${dateKey}_${userDoc.id}`,
-                    title: exports.kDailyPlaysReminderMessage.title,
-                    body: exports.kDailyPlaysReminderMessage.body,
+                    title: message.title,
+                    body: message.body,
                     userUid: userDoc.id,
                     createdBy: 'system/remindUsersWithRemainingDailyPlays',
                 });
