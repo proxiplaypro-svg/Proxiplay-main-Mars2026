@@ -6,7 +6,7 @@ Mise à jour : 23/12/2026.
 ## Vue d'ensemble
 
 - [ ] 1. Améliorer le message incitant à scanner les QR codes en boutique.
-      À trancher : message existant depuis la 1.1.3, inchangé depuis. Bilan ci-dessous.
+      Développé le 23/12/2026 : 5 messages ajoutés aux 3 existants (8 en rotation). Reste : essai sur téléphone.
 - [x] 2. Permettre une tentative supplémentaire en boutique via les QR codes existants.
       En ligne (confirmé le 23/12/2026) ; dans le code depuis le 25/10/2026, avec tests.
 - [x] 3. Rendre les notifications push cliquables.
@@ -16,20 +16,21 @@ Mise à jour : 23/12/2026.
 - [x] 5. Intégrer le consentement newsletter et sa gestion RGPD.
       En ligne (confirmé le 23/12/2026) ; dans le code depuis novembre 2026.
 - [ ] 6. Afficher automatiquement les dates de début et de fin du défi d'assiduité.
-      À développer (serveur et application). Bilan ci-dessous.
+      À préciser : périmètre en cours de discussion (23/12/2026). Bilan ci-dessous.
 - [x] 7. Afficher le titre personnalisé du défi renseigné dans l'Admin.
       En ligne (confirmé le 23/12/2026).
 - [ ] 8. Afficher correctement les centimes des lots. Précisions ci-dessous.
-      À développer (application). Bilan ci-dessous.
-- [ ] 9. Améliorer le cadrage des images des lots.
-      À développer ; aucun changement depuis la 1.1.4. Bilan ci-dessous.
+      Développé le 23/12/2026 : le serveur ne tronque plus les centimes, l'application affiche « 11,90 € ».
+      Reste : déploiement des Functions, puis réenregistrer depuis l'Admin les défis déjà saisis avec centimes.
+- [x] 9. Améliorer le cadrage des images des lots.
+      Sans objet : décision du 23/12/2026, cadrage conservé (deux formats d'image, horizontal et vertical).
 - [ ] 10. Adapter les instructions dans « Mes lots » lorsque ProxiPlay remet directement le lot.
-      À développer : instructions contradictoires aujourd'hui. Bilan ci-dessous.
+      Développé le 23/12/2026 : lot remis par ProxiPlay, « Communiquez ce code à ProxiPlay pour recevoir votre lot ».
 - [ ] 11. Vérifier le comportement des mises à jour Android et iOS.
       Mécanisme présent depuis août 2026 ; essai sur téléphone à faire. Bilan ci-dessous.
 - [ ] 12. Ajouter la popup « À demain ! » lorsque le joueur a épuisé toutes ses parties, bonus compris, avec
       l'option « J'ai compris, ne plus afficher ce message ».
-      À développer : absent du code. Bilan ci-dessous.
+      Développé le 23/12/2026 : accueil et fiche du jeu, une fois par jour au plus. Reste : essai sur téléphone.
 - [ ] 13. Placer la rubrique « Le jeu du parrainage » selon le statut réel de la campagne : emplacement actuel si elle
       est active, juste après « Jeux terminés » et avant les bandeaux parrainage commerçant et publicité, une fois le
       tirage effectué. Respecter le masquage Admin,
@@ -78,6 +79,19 @@ correctif du retour arrière, compteur et bannière de parrainage.
 | 12. Popup « À demain ! » | À développer | Absente du code. |
 
 Reste à développer pour la 1.1.5 : points 6, 8, 9, 10, 12, 13 (application) et la suite du point 14.
+
+Mise à jour du 23/12/2026 (après le bilan) :
+- 1 : 5 messages ajoutés (`lib/utils/partner_play_messages.dart`), même fréquence.
+- 8 : `normalizePrizeValue` arrondit au centime côté serveur (`monthly_challenge.js`) ; l'application lit la
+  valeur en décimal et l'affiche avec les centimes. Une ancienne version de l'application affiche toujours
+  l'entier, sans erreur. Les défis enregistrés avant le déploiement ont été tronqués : les réenregistrer.
+- 9 : laissé tel quel (décision).
+- 10 : consigne du code selon qui remet le lot (`lib/utils/prize_claim_instruction.dart`).
+- 12 : popup « À demain ! » (`lib/utils/out_of_plays_popup.dart`, `lib/components/out_of_plays_popup_dialog.dart`) :
+  aucune partie du jour ni bonus, hors bonus de parrainage ; au plus une fois par jour et par compte ; jamais
+  après « Ne plus afficher ce message » ; pas sur la fiche d'un jeu tant que la partie QR en boutique reste
+  possible. Mémorisation sur l'appareil, aucune écriture serveur.
+- Reste : 6 (à préciser), 11 (essai sur téléphone), 13 (application), suite du 14.
 
 ## 8. Centimes des lots
 
