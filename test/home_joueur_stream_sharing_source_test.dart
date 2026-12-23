@@ -35,12 +35,15 @@ void main() {
     );
   });
 
-  test('each stored stream feeds exactly one StreamBuilder', () {
+  test('each stored stream is listened to exactly once', () {
     for (final name in storedStreams) {
+      // A StreamBuilder or, for the referral games (two Home slots, 1.1.5),
+      // one single explicit listener.
       final uses = RegExp('stream:${RegExp.escape(name)}[,)]')
-          .allMatches(compact)
-          .length;
-      expect(uses, 1, reason: '$name is passed to $uses StreamBuilders');
+              .allMatches(compact)
+              .length +
+          '$name.listen('.allMatches(compact).length;
+      expect(uses, 1, reason: '$name is listened to $uses times');
     }
   });
 

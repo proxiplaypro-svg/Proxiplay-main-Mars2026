@@ -1,5 +1,6 @@
 import '/auth/firebase_auth/auth_util.dart';
 import '/components/out_of_plays_popup_dialog.dart';
+import '/utils/referral_game_home_slot.dart';
 import '/backend/backend.dart';
 import '/utils/play_balance.dart';
 import '/backend/schema/enums/enums.dart';
@@ -141,7 +142,12 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
   late final Stream<QuerySnapshot<Map<String, dynamic>>> _qrOnlyGamesStream;
   late final Stream<QuerySnapshot<Map<String, dynamic>>>
       _activeReferralGamesStream;
-  static const _drawnReferralGameDisplayDays = 14;
+  // Une seule écoute de _activeReferralGamesStream (1.1.5, point 13) : elle
+  // alimente les deux emplacements de la rubrique « Le jeu du parrainage ».
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>?
+      _activeReferralGamesSubscription;
+  QueryDocumentSnapshot<Map<String, dynamic>>? _activeReferralGame;
+  bool _activeReferralGamesLoaded = false;
   Future<({QueryDocumentSnapshot<Map<String, dynamic>> game, String winnerLabel})?>?
       _lastDrawnReferralGameFuture;
   final Map<String, Stream<DocumentSnapshot<Map<String, dynamic>>>>
@@ -603,30 +609,26 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     );
   }
 
-  /// Last drawn referral game, shown with its winner for
-  /// _drawnReferralGameDisplayDays after the draw. Equality filters only (no
-  /// composite index); referral games are few, one at a time.
+  /// Le dernier jeu de parrainage tiré, avec son gagnant, pendant 14 jours
+  /// après le tirage (1.1.5, point 13). Seul le dernier tiré compte : s'il est masqué
+  /// depuis l'Admin (`ended_hidden`), rien n'est affiché, et un ancien jeu
+  /// tiré ne réapparaît jamais. Filtre d'égalité seul (pas d'index composé) ;
+  /// les jeux de parrainage sont peu nombreux.
   Future<({QueryDocumentSnapshot<Map<String, dynamic>> game, String winnerLabel})?>
       _loadLastDrawnReferralGame() async {
     try {
       final snapshot = await FirebaseFirestore.instance
           .collection('referral_games')
-          .where('status', isEqualTo: 'ended')
-          .where('draw_status', isEqualTo: 'completed')
+          .where('status', whereIn: kTerminatedReferralGameStatuses)
           .get();
-      DateTime drawnAt(QueryDocumentSnapshot<Map<String, dynamic>> doc) =>
-          (doc.data()['drawn_at'] as Timestamp?)?.toDate() ??
-          DateTime.fromMillisecondsSinceEpoch(0);
-      final games = snapshot.docs.toList()
-        ..sort((a, b) => drawnAt(b).compareTo(drawnAt(a)));
-      if (games.isEmpty ||
-          DateTime.now().difference(drawnAt(games.first)).inDays >=
-              _drawnReferralGameDisplayDays) {
+      final last = pickLastDrawnReferralGame(snapshot.docs,
+          now: DateTime.now());
+      if (last == null) {
         return null;
       }
       return (
-        game: games.first,
-        winnerLabel: await fetchReferralGameWinnerLabel(games.first.id),
+        game: last,
+        winnerLabel: await fetchReferralGameWinnerLabel(last.id),
       );
     } catch (error) {
       debugPrint('[home] last drawn referral game failed: $error');
@@ -634,92 +636,125 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     }
   }
 
-  /// "LE JEU DU PARRAINAGE": the active referral game, in its own section;
-  /// without one, the last drawn game and its winner (first name and city,
-  /// public projection) for a few days, like the other finished games.
-  /// Hidden (no space taken) when there is neither or for a guest: a guest
-  /// never queries referral_games (rules require auth). The stored
-  /// _activeReferralGamesStream is listened to here only \u2014 see
-  /// test/home_joueur_stream_sharing_source_test.dart.
+  /// Ouvre l'unique écoute des jeux de parrainage actifs, après la garde
+  /// invité des deux emplacements. Un jeu qui n'est plus actif (tiré,
+  /// suspendu) fait relire le dernier jeu tiré.
+  void _listenActiveReferralGames() {
+    if (_activeReferralGamesSubscription != null) {
+      return;
+    }
+    _activeReferralGamesSubscription =
+        _activeReferralGamesStream.listen((snapshot) {
+      final active = snapshot.docs.isEmpty ? null : snapshot.docs.first;
+      if (_inviteBannerRefresh.onActiveGameChanged(active?.id)) {
+        _reloadSharePromoStateAfterBuild();
+      }
+      final previousId = _activeReferralGame?.id;
+      safeSetState(() {
+        if (previousId != null && previousId != active?.id) {
+          _lastDrawnReferralGameFuture = null;
+        }
+        _activeReferralGame = active;
+        _activeReferralGamesLoaded = true;
+      });
+    }, onError: (Object error) {
+      debugPrint('[home] active referral games failed: $error');
+    });
+  }
+
+  /// En-tête, phrase et carte de la rubrique « LE JEU DU PARRAINAGE ».
+  Widget _referralGameSection(
+    BuildContext context,
+    QueryDocumentSnapshot<Map<String, dynamic>> game,
+    String intro, {
+    required Key key,
+    String? winnerLabel,
+  }) =>
+      Column(
+        key: key,
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: _sectionHeader(
+          context,
+          'LE JEU DU PARRAINAGE',
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                intro,
+                style: FlutterFlowTheme.of(context).bodyMedium.override(
+                      font: GoogleFonts.inter(
+                        fontWeight: FontWeight.w500,
+                        fontStyle:
+                            FlutterFlowTheme.of(context).bodyMedium.fontStyle,
+                      ),
+                      color: FlutterFlowTheme.of(context).secondaryText,
+                      letterSpacing: 0.0,
+                    ),
+              ),
+              const SizedBox(height: 10.0),
+              // Wide banner, like the "JEUX A SCANNER" cards.
+              ReferralGameCard(
+                gameSnapshot: game,
+                wide: true,
+                winnerLabel: winnerLabel,
+              ),
+              // Same space after the card as the "BONUS FIDÉLITÉ" one, so
+              // the next title does not touch it.
+              const SizedBox(height: _bonusZoneTrailingSpace),
+            ],
+          ),
+        ),
+      );
+
+  /// "LE JEU DU PARRAINAGE", emplacement prioritaire : le jeu actif seulement.
+  /// Hidden (no space taken) without an active game or for a guest: a guest
+  /// never queries referral_games (rules require auth).
   Widget _buildReferralGamesZone(BuildContext context) {
     if (isGuestOrAnonymous || currentUserUid.isEmpty) {
       return const SizedBox.shrink();
     }
-    Widget section(
-      QueryDocumentSnapshot<Map<String, dynamic>> game,
-      String intro, {
-      String? winnerLabel,
-    }) =>
-        Column(
-          key: const ValueKey('referral-games-zone'),
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: _sectionHeader(
-            context,
-            'LE JEU DU PARRAINAGE',
-            Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  intro,
-                  style: FlutterFlowTheme.of(context).bodyMedium.override(
-                        font: GoogleFonts.inter(
-                          fontWeight: FontWeight.w500,
-                          fontStyle:
-                              FlutterFlowTheme.of(context).bodyMedium.fontStyle,
-                        ),
-                        color: FlutterFlowTheme.of(context).secondaryText,
-                        letterSpacing: 0.0,
-                      ),
-                ),
-                const SizedBox(height: 10.0),
-                // Wide banner, like the "JEUX A SCANNER" cards.
-                ReferralGameCard(
-                  gameSnapshot: game,
-                  wide: true,
-                  winnerLabel: winnerLabel,
-                ),
-                // Same space after the card as the "BONUS FIDÉLITÉ" one, so
-                // the next title ("NOUVEAUTÉS") does not touch it.
-                const SizedBox(height: _bonusZoneTrailingSpace),
-              ],
-            ),
-          ),
-        );
-    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: _activeReferralGamesStream,
-      builder: (context, referralSnapshot) {
-        final docs = referralSnapshot.data?.docs ?? const [];
-        if (referralSnapshot.hasData &&
-            _inviteBannerRefresh
-                .onActiveGameChanged(docs.isEmpty ? null : docs.first.id)) {
-          _reloadSharePromoStateAfterBuild();
-        }
-        if (docs.isNotEmpty) {
-          // No promise of a win: tickets give a chance in the draw.
-          return section(
-            docs.first,
-            'Parrainez vos amis, obtenez des tickets et tentez votre chance\u00A0!',
-          );
-        }
-        if (!referralSnapshot.hasData) {
+    _listenActiveReferralGames();
+    final active = _activeReferralGame;
+    if (active == null) {
+      return const SizedBox.shrink();
+    }
+    // No promise of a win: tickets give a chance in the draw.
+    return _referralGameSection(
+      context,
+      active,
+      'Parrainez vos amis, obtenez des tickets et tentez votre chance\u00A0!',
+      key: const ValueKey('referral-games-zone'),
+    );
+  }
+
+  /// "LE JEU DU PARRAINAGE" une fois le tirage effectué (1.1.5, point 13) :
+  /// après « Jeux terminés », avant le parrainage commerçant et la publicité.
+  /// Jamais en même temps qu'un jeu actif ; rien pour un invité ni pour un
+  /// dernier jeu masqué.
+  Widget _buildDrawnReferralGameZone(BuildContext context) {
+    if (isGuestOrAnonymous || currentUserUid.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    _listenActiveReferralGames();
+    if (!_activeReferralGamesLoaded || _activeReferralGame != null) {
+      return const SizedBox.shrink();
+    }
+    _lastDrawnReferralGameFuture ??= _loadLastDrawnReferralGame();
+    return FutureBuilder(
+      future: _lastDrawnReferralGameFuture,
+      builder: (context, drawnSnapshot) {
+        final drawn = drawnSnapshot.data;
+        if (drawn == null) {
           return const SizedBox.shrink();
         }
-        _lastDrawnReferralGameFuture ??= _loadLastDrawnReferralGame();
-        return FutureBuilder(
-          future: _lastDrawnReferralGameFuture,
-          builder: (context, drawnSnapshot) {
-            final drawn = drawnSnapshot.data;
-            if (drawn == null) {
-              return const SizedBox.shrink();
-            }
-            return section(
-              drawn.game,
-              'Le tirage a eu lieu, merci à tous les parrains\u00A0!',
-              winnerLabel: drawn.winnerLabel,
-            );
-          },
+        return _referralGameSection(
+          context,
+          drawn.game,
+          'Le tirage a eu lieu, merci à tous les parrains\u00A0!',
+          key: const ValueKey('drawn-referral-game-zone'),
+          winnerLabel: drawn.winnerLabel,
         );
       },
     );
@@ -2359,6 +2394,9 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
     _merchantReferralEnabledFuture = _loadMerchantReferralEnabled();
     _adHomeBannerFuture = _loadAdHomeBannerConfig();
     _adHomeReferralBannerFuture = _loadAdHomeReferralBannerConfig();
+    // Relit le dernier jeu de parrainage tiré : un masquage depuis l'Admin
+    // est pris en compte au rafraîchissement (1.1.5, point 13).
+    _lastDrawnReferralGameFuture = null;
     // Vider les caches d'enseignes pour forcer le rechargement des données fraîches.
     _featuredEnseignesSectionCache.clear();
     _endingSoonEnseignesSectionCache.clear();
@@ -2402,6 +2440,7 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
 
   @override
   void dispose() {
+    _activeReferralGamesSubscription?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _model.dispose();
 
@@ -3674,6 +3713,8 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                                   },
                                                                 ),
                                                               ),
+                                                              _buildDrawnReferralGameZone(
+                                                                  context),
                                                               _buildMerchantReferralZone(
                                                                   context),
                                                               _buildAdHomeReferralBannerZone(
@@ -5442,6 +5483,8 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
                                                             height: 5.0)),
                                                       ),
                                                     ),
+                                                  _buildDrawnReferralGameZone(
+                                                      context),
                                                   _buildMerchantReferralZone(
                                                       context),
                                                   _buildAdHomeReferralBannerZone(

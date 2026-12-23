@@ -66,6 +66,7 @@ class ReferralGameCard extends StatelessWidget {
         ? gameData['title'] as String
         : 'Jeu de parrainage';
     final imageUrl = (gameData['image_url'] as String?) ?? '';
+    final isEnded = isReferralGameEnded(gameData, winnerLabel: winnerLabel);
     final prizeText = _prizeBadgeText(gameData);
     final endDateText = winnerLabel ??
         (endDate != null
@@ -94,6 +95,7 @@ class ReferralGameCard extends StatelessWidget {
             prizeText: prizeText,
             programLabel: programLabel,
             endDate: endDate,
+            isEnded: isEnded,
             onTap: onTap,
           );
       if (partnerEnseigneRef == null) {
@@ -119,6 +121,7 @@ class ReferralGameCard extends StatelessWidget {
         prizeText: prizeText,
         endDateText: endDateText,
         showOfferedByLabel: false,
+        desaturateImage: isEnded,
         width: width ?? AppStyles.gameCardWidth,
         height: height,
         onTap: onTap,
@@ -141,6 +144,7 @@ class ReferralGameCard extends StatelessWidget {
           endDateText: endDateText,
           enseigneRef: partnerName.isNotEmpty ? partnerEnseigneRef : null,
           showOfferedByLabel: partnerName.isNotEmpty,
+          desaturateImage: isEnded,
           width: width ?? AppStyles.gameCardWidth,
           height: height,
           onTap: onTap,
@@ -156,6 +160,7 @@ class ReferralGameCard extends StatelessWidget {
     required String prizeText,
     required String programLabel,
     required DateTime? endDate,
+    required bool isEnded,
     required VoidCallback onTap,
   }) {
     final theme = FlutterFlowTheme.of(context);
@@ -181,7 +186,20 @@ class ReferralGameCard extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 imageUrl.isNotEmpty
-                    ? ProxiplayNetworkImage(imageUrl: imageUrl, fit: BoxFit.cover)
+                    ? (isEnded
+                        // Jeu terminé : image grisée, comme les autres jeux
+                        // terminés (game_card_widget.dart).
+                        ? ColorFiltered(
+                            key: const ValueKey('referral-game-ended-image'),
+                            colorFilter: ColorFilter.mode(
+                              Colors.grey.withValues(alpha: 0.9),
+                              BlendMode.saturation,
+                            ),
+                            child: ProxiplayNetworkImage(
+                                imageUrl: imageUrl, fit: BoxFit.cover),
+                          )
+                        : ProxiplayNetworkImage(
+                            imageUrl: imageUrl, fit: BoxFit.cover))
                     : Container(color: theme.fieldBg),
                 DecoratedBox(
                   decoration: BoxDecoration(
@@ -293,3 +311,10 @@ class ReferralGameCard extends StatelessWidget {
     );
   }
 }
+
+/// Jeu de parrainage terminé (tiré, masqué ou avec un gagnant affiché) :
+/// son image est grisée.
+bool isReferralGameEnded(Map<String, dynamic> gameData, {String? winnerLabel}) =>
+    winnerLabel != null ||
+    gameData['status'] == 'ended' ||
+    gameData['status'] == 'ended_hidden';

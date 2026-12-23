@@ -127,7 +127,7 @@ void main() {
       expect('_reloadSharePromoStateAfterBuild();'.allMatches(home).length, 2);
       expect(
           home,
-          contains('.onActiveGameChanged(docs.isEmpty?null:docs.first.id)'));
+          contains('.onActiveGameChanged(active?.id)'));
       expect(
           home,
           contains(
