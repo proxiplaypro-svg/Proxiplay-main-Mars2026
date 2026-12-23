@@ -216,13 +216,21 @@ function testHandler({callerData = {}} = {}) {
   return {handler, sent};
 }
 
-const adminAuth = {uid: "admin1", token: {email: "proxiplay.pro@gmail.com"}};
+// Email admin historique : reconnu seulement s'il est verifie (phase0 lot 0.8).
+const adminAuth = {uid: "admin1", token: {email: "proxiplay.pro@gmail.com", email_verified: true}};
 const draft = {subject: "Bravo {{prenom}}", body: "Code : {{code}} pour {{lot}}"};
 
 test("test admin : non connecte et non-admin refuses, rien n'est envoye", async () => {
   const {handler, sent} = testHandler();
   await assert.rejects(handler(draft, {}), {code: "unauthenticated"});
   await assert.rejects(handler(draft, {auth: {uid: "u1", token: {email: "joueur@example.com"}}}), {code: "permission-denied"});
+  assert.equal(sent.length, 0);
+});
+
+test("test admin : email admin historique non verifie refuse", async () => {
+  const {handler, sent} = testHandler();
+  await assert.rejects(handler(draft, {auth: {uid: "admin1", token: {email: "proxiplay.pro@gmail.com"}}}),
+    {code: "permission-denied"});
   assert.equal(sent.length, 0);
 });
 
