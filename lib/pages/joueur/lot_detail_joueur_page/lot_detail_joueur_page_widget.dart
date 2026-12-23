@@ -6,6 +6,7 @@ import '/components/custom_nav_bar_joueur_widget.dart';
 
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
+import '/utils/prize_claim_instruction.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -254,9 +255,9 @@ class _LotDetailJoueurPageWidgetState extends State<LotDetailJoueurPageWidget> {
                                     fontWeight: FontWeight.w800,
                                     letterSpacing: 1))),
                         const SizedBox(height: 12),
-                        const Text('Présentez ce code au commerçant',
+                        Text(prizeClaimInstruction(prize.fulfillmentType),
                             textAlign: TextAlign.center,
-                            style: TextStyle(color: ink)),
+                            style: const TextStyle(color: ink)),
                         const SizedBox(height: 8),
                         TextButton.icon(
                             onPressed: _copyClaimCode,
