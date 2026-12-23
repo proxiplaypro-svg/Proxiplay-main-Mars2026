@@ -16,8 +16,9 @@ Mise à jour : 23/12/2026.
       En ligne (confirmé le 23/12/2026) ; dans le code depuis novembre 2026.
 - [x] 5. Intégrer le consentement newsletter et sa gestion RGPD.
       En ligne (confirmé le 23/12/2026) ; dans le code depuis novembre 2026.
-- [ ] 6. Afficher automatiquement les dates de début et de fin du défi d'assiduité.
-      À préciser : périmètre en cours de discussion (23/12/2026). Bilan ci-dessous.
+- [x] 6. Afficher automatiquement les dates de début et de fin du défi d'assiduité.
+      Couvert par le règlement (décision du 23/12/2026) : les dates sont écrites à la main dans le texte du
+      règlement saisi dans l'Admin ; à retoucher si les dates du défi changent.
 - [x] 7. Afficher le titre personnalisé du défi renseigné dans l'Admin.
       En ligne (confirmé le 23/12/2026).
 - [ ] 8. Afficher correctement les centimes des lots. Précisions ci-dessous.
@@ -92,7 +93,9 @@ Mise à jour du 23/12/2026 (après le bilan) :
   aucune partie du jour ni bonus, hors bonus de parrainage ; au plus une fois par jour et par compte ; jamais
   après « Ne plus afficher ce message » ; pas sur la fiche d'un jeu tant que la partie QR en boutique reste
   possible. Mémorisation sur l'appareil, aucune écriture serveur.
-- Reste : 6 (à préciser), 11 (essai sur téléphone), 13 (application), suite du 14.
+- 6 : couvert par le règlement (décision).
+- 1 : le message existant « Un QR code en boutique, une chance en plus ! » est conservé (décision).
+- Reste : 11 (essai sur téléphone), 13 (application), suite du 14.
 
 ## 8. Centimes des lots
 
