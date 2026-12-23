@@ -1,3 +1,4 @@
+import '/utils/french_plural.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/app_styles.dart';
 import '/models/monthly_challenge_models.dart';
@@ -70,7 +71,7 @@ class BonusGameCardWidget extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(
-            'Jouez ${state.targetDays} jours pour participer',
+            'Jouez ${frenchCount(state.targetDays, 'jour')} pour participer',
             style: theme.titleMedium.override(
               font: GoogleFonts.interTight(fontWeight: FontWeight.w800),
               color: const Color(0xFF2C2F5B),
@@ -85,7 +86,7 @@ class BonusGameCardWidget extends StatelessWidget {
                   size: 17.0, color: _navy),
               const SizedBox(width: 6.0),
               Text(
-                '${state.activeDaysCount}/${state.targetDays} jours',
+                '${state.activeDaysCount}/${frenchCount(state.targetDays, 'jour')}',
                 style: theme.bodyMedium.override(
                   font: GoogleFonts.interTight(fontWeight: FontWeight.w800),
                   color: const Color(0xFF2C2F5B),
