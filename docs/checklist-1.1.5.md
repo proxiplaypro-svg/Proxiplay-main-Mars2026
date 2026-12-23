@@ -42,7 +42,8 @@ Mise à jour : 23/12/2026.
 - [ ] 14. Corriger le singulier et le pluriel du compteur de chances (« 0 chance », « 1 chance », « 2 chances ») et des
       autres compteurs de l'application. Précisions ci-dessous.
       Compteur de chances : développé, tests automatiques et émulateur validés. Validation sur téléphone physique : en
-      attente. Autres compteurs : à faire.
+      attente. Autres compteurs : développés le 23/12/2026, tests automatiques validés ; notification de fin de jeu
+      suivi à déployer avec les Functions. Reste : vérification sur téléphone.
 - [ ] 15. Faire réapparaître automatiquement la bannière classique de parrainage dès que le joueur n'a plus aucune partie,
       bonus compris, et qu'aucun jeu de parrainage n'est actif. Précisions ci-dessous.
       Développé, tests automatiques et émulateur validés. Validation sur téléphone physique : en attente.
@@ -164,25 +165,29 @@ Règle en français : singulier pour 0 et 1, pluriel à partir de 2. Dans le cod
 - [ ] Compteur de chances, `lib/components/app_bar_joueur_widget.dart` : affichait « 0 chances ». Développé, tests
       automatiques et émulateur validés le 14/12/2026, fusionné dans la 1.1.5 le 16/12/2026 (PR #6). Validation sur
       téléphone physique : en attente.
-- [ ] « Mes lots », `lots_joueur_page_widget.dart` : « 0 lots gagnés », « 0 retirés », « 0 expirés ».
-- [ ] Fiche jeu commerçant, `jeu_detail_commercant_page_widget.dart` : « 0 lots ».
-- [ ] Défi d'assiduité, `bonus_game_card_widget.dart` et `monthly_challenge_banner_widget.dart` : « jours » est fixe,
+- [x] « Mes lots », `lots_joueur_page_widget.dart` : « 0 lots gagnés », « 0 retirés », « 0 expirés ».
+- [x] Fiche jeu commerçant, `jeu_detail_commercant_page_widget.dart` : « 0 lots ».
+- [x] Défi d'assiduité, `bonus_game_card_widget.dart` et `monthly_challenge_banner_widget.dart` : « jours » est fixe,
       d'où « 1 jours » pour un objectif d'un jour.
 
 À corriger dans les écrans d'administration de l'application :
 
-- [ ] `delete_comm_admin_page_widget.dart` : « 0 jeux en cours », « 1 jeux en cours ».
-- [ ] `monthly_challenge_stats_admin_page_widget.dart` : « 1 jours ».
+- [x] `delete_comm_admin_page_widget.dart` : « 0 jeux en cours », « 1 jeux en cours ».
+- [x] `monthly_challenge_stats_admin_page_widget.dart` : « 1 jours ».
 
 Côté serveur, indépendant de la version mobile :
 
-- [ ] Notification de fin de jeu suivi (`firebase/functions/index.js`) : « se termine dans 1 jours » si le délai réglé
+- [x] Notification de fin de jeu suivi (`firebase/functions/index.js`) : « se termine dans 1 jours » si le délai réglé
       est d'un jour. Cloud Function à déployer séparément, après validation.
+
+Développé le 23/12/2026 : règle commune `lib/utils/french_plural.dart` (`n >= 2`) ; serveur
+`formatEndingSoonDelay` ; tests `test/french_plural_counters_test.dart` et
+`firebase/functions/test/ending_soon_delay_plural.test.js`.
 
 Déjà corrects : parties du jour et parties bonus, tickets et chances de la fiche jeu, lots à récupérer du profil,
 jours restants du défi, nombre de joueurs et de commerçants dans l'administration.
 
-- [ ] Test automatique avec 0, 1 et 2 pour chaque compteur corrigé.
+- [x] Test automatique avec 0, 1 et 2 pour chaque compteur corrigé.
 
 ## 15. Bannière classique de parrainage sur l'accueil
 
