@@ -7,18 +7,18 @@ Mise à jour : 23/12/2026.
 
 - [ ] 1. Améliorer le message incitant à scanner les QR codes en boutique.
       À trancher : message existant depuis la 1.1.3, inchangé depuis. Bilan ci-dessous.
-- [ ] 2. Permettre une tentative supplémentaire en boutique via les QR codes existants.
-      Présent dans le code depuis le 25/10/2026, avec tests. Bilan ci-dessous.
-- [ ] 3. Rendre les notifications push cliquables.
-      Présent dans le code depuis le 06/10/2026, avec tests. Bilan ci-dessous.
-- [ ] 4. Intégrer le règlement du parrainage commerçant et les conditions du bon de 50 €.
-      Présent dans le code depuis novembre 2026. Bilan ci-dessous.
-- [ ] 5. Intégrer le consentement newsletter et sa gestion RGPD.
-      Présent dans le code depuis novembre 2026. Bilan ci-dessous.
+- [x] 2. Permettre une tentative supplémentaire en boutique via les QR codes existants.
+      En ligne (confirmé le 23/12/2026) ; dans le code depuis le 25/10/2026, avec tests.
+- [x] 3. Rendre les notifications push cliquables.
+      En ligne (confirmé le 23/12/2026) ; dans le code depuis le 06/10/2026, avec tests.
+- [x] 4. Intégrer le règlement du parrainage commerçant et les conditions du bon de 50 €.
+      En ligne (confirmé le 23/12/2026) ; dans le code depuis novembre 2026.
+- [x] 5. Intégrer le consentement newsletter et sa gestion RGPD.
+      En ligne (confirmé le 23/12/2026) ; dans le code depuis novembre 2026.
 - [ ] 6. Afficher automatiquement les dates de début et de fin du défi d'assiduité.
       À développer (serveur et application). Bilan ci-dessous.
-- [ ] 7. Afficher le titre personnalisé du défi renseigné dans l'Admin.
-      Présent dans le code. Bilan ci-dessous.
+- [x] 7. Afficher le titre personnalisé du défi renseigné dans l'Admin.
+      En ligne (confirmé le 23/12/2026).
 - [ ] 8. Afficher correctement les centimes des lots. Précisions ci-dessous.
       À développer (application). Bilan ci-dessous.
 - [ ] 9. Améliorer le cadrage des images des lots.
