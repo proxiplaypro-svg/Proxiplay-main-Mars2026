@@ -1,7 +1,7 @@
 # Checklist ProxiPlay 1.1.5
 
 Document de référence de la version 1.1.5. Une case se coche quand le point est développé, testé et validé.
-Mise à jour : 16/12/2026.
+Mise à jour : 23/12/2026.
 
 ## Vue d'ensemble
 
@@ -37,6 +37,9 @@ Mise à jour : 16/12/2026.
       essais sur téléphone. Précisions ci-dessous.
 - [ ] 17. Fonctions de souscription V2.1 (`phase1-t2b`) réunies dans la 1.1.5, fin des tarifs négociés (remplacés par
       les codes promotionnels de première année). Fusionné ; reste le déploiement. Précisions ci-dessous.
+- [ ] 18. Email au gagnant modifiable depuis l'Admin (deux modèles selon qui remet le lot, email propre à un jeu,
+      bouton de test) : partie serveur réintégrée dans la 1.1.5 (PR #3) ; l'Admin est en production depuis le
+      11/12/2026. Reste le déploiement des Functions. Précisions ci-dessous.
 
 ## 8. Centimes des lots
 
@@ -271,11 +274,46 @@ comptée à la confirmation du contrat par l'admin.
 
 ### Autres PR
 
-- [x] PR proxiplaypro-svg/Proxiplay-main-Mars2026#3 (e-mail gagnant modifiable depuis l'Admin) : fermée sans fusion le
-      16/12/2026, hors 1.1.5. Branche `feat/prize-winner-email-template` conservée.
+- [x] PR proxiplaypro-svg/Proxiplay-main-Mars2026#3 (e-mail gagnant modifiable depuis l'Admin) : fermée par erreur le
+      16/12/2026, rouverte et intégrée à la 1.1.5 le 23/12/2026. Voir le point 18.
 - [x] PR proxiplaypro-svg/Proxiplay-main-Mars2026#2 (« Parrainage commerçant, publicités et chantiers 1.1.2 à 1.1.5
       vers main », 133 commits) : fermée sans fusion le 16/12/2026. Ses commits sont dans la 1.1.5, sauf un.
 - [ ] Commit `bb3dfff` « lot du parrainage géré dans l'Admin » (26/11/2026), présent **uniquement** sur la branche
       `feat/merchant-referral-reward` (ni 1.1.4, ni 1.1.5, ni Admin) : lot défini dans l'Admin au lieu de 50 € fixes,
       fonction `adminSetMerchantReferralReward`, affichage du lot dans l'application. À décider : le reprendre dans une
       version suivante ou l'abandonner. Ne pas supprimer la branche d'ici là.
+
+## 18. Email au gagnant modifiable depuis l'Admin
+
+L'Admin (PR proxiplaypro-svg/proxiplay-admin#15) est en production depuis le 11/12/2026 : page « Email gagnant », email
+propre à un jeu (fiche du jeu et formulaire Nouveau jeu), bouton « M'envoyer un test ». La partie serveur est dans la
+PR proxiplaypro-svg/Proxiplay-main-Mars2026#3, fermée par erreur le 16/12/2026 sans vérifier ce lien, puis rouverte.
+
+Tant que les Functions de la 1.1.5 ne sont pas déployées :
+
+- les textes enregistrés dans l'Admin ne sont pas utilisés : les gagnants reçoivent l'ancien texte codé en dur ;
+- le bouton « M'envoyer un test » échoue (fonction `adminSendPrizeWinnerEmailTest` absente).
+
+Sauf si cette partie serveur a déjà été déployée depuis la branche de la PR #3 : le script de vérification le dira (la
+fonction n'apparaîtra alors ni en suppression ni en création).
+
+### Développement
+
+- [x] `notifyPrizeWon` lit, dans l'ordre : l'email propre au jeu (`winner_email`), le modèle du type de lot
+      (`app_config/prize_winner_email` ou `app_config/prize_winner_email_platform` selon `fulfillment_type`), sinon le
+      texte codé en dur. Modèle absent, inactif ou invalide : texte d'origine, à l'identique.
+- [x] Callable `adminSendPrizeWinnerEmailTest` (us-central1, admin seulement) : envoie le modèle saisi, avec des
+      données fictives, à l'email de l'admin connecté. Rien n'est écrit.
+- [x] Aucune règle Firestore modifiée ; aucun fichier de l'application Flutter.
+- [x] Contrat vérifié avec l'Admin en production : mêmes documents, mêmes variables (`{{prenom}}`, `{{lot}}`,
+      `{{enseigne}}`, `{{code}}` obligatoire, `{{lien_boutique}}`, `{{ville}}`), mêmes limites (objet 200, corps 5000),
+      même nom et même région de callable.
+- [x] Intégré à la 1.1.5 le 23/12/2026. Suite Functions sur émulateurs : 1237 sur 1238, seul échec un test de la PR #3
+      écrit avant le durcissement de l'email admin (lot 0.8), corrigé ; ses 38 tests repassent.
+
+### Après le déploiement des Functions
+
+- [ ] Admin, « Email gagnant » : « M'envoyer un test » sur chacun des deux modèles ; l'email arrive.
+- [ ] Un vrai gain sur un jeu de test : l'email reçu est le modèle du type de lot, ou l'email propre au jeu s'il existe.
+- [ ] Les textes déjà enregistrés dans l'Admin depuis le 11/12/2026 seront utilisés dès le déploiement : les relire
+      avant.
