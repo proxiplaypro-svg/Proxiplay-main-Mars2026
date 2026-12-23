@@ -34,11 +34,11 @@ void main() {
 
   test('the referral card is built in one place only: its section', () {
     expect('ReferralGameCard('.allMatches(compact).length, 1);
+    final section = methodBody('Widget_referralGameSection(');
+    expect(section, contains("'LEJEUDUPARRAINAGE'"));
+    expect(section, contains('ReferralGameCard(gameSnapshot:game,wide:true,winnerLabel:winnerLabel,)'));
     final zone = methodBody('Widget_buildReferralGamesZone(BuildContextcontext)');
-    expect(zone, contains('ReferralGameCard('));
-    expect(zone, contains("'LEJEUDUPARRAINAGE'"));
-    expect(zone, contains('ReferralGameCard(gameSnapshot:game,wide:true,winnerLabel:winnerLabel,)'));
-    expect(zone, contains('returnsection(docs.first,'));
+    expect(zone, contains('return_referralGameSection(context,active,'));
   });
 
   test('the explanation promises a chance, never a win', () {
@@ -48,21 +48,70 @@ void main() {
     expect(zone.toLowerCase(), isNot(contains('gagnez')));
   });
 
-  test('without an active game: the last drawn game and its winner, else hidden; never for a guest', () {
+  test('priority slot: the active game only, never for a guest', () {
     final zone = methodBody('Widget_buildReferralGamesZone(BuildContextcontext)');
     final guard = zone.indexOf('if(isGuestOrAnonymous||currentUserUid.isEmpty){returnconstSizedBox.shrink();}');
-    final stream = zone.indexOf('stream:_activeReferralGamesStream');
-    final drawn = zone.indexOf('_lastDrawnReferralGameFuture??=_loadLastDrawnReferralGame();');
+    final listen = zone.indexOf('_listenActiveReferralGames();');
     expect(guard, greaterThan(-1));
-    expect(stream, greaterThan(guard), reason: 'no query before the guest guard');
-    expect(drawn, greaterThan(stream), reason: 'drawn game only when no game is active');
-    expect(zone, contains('if(drawn==null){returnconstSizedBox.shrink();}'));
-    expect(zone, contains('winnerLabel:drawn.winnerLabel'));
-    // Public projection only (first name and city), never users/{winner}.
-    expect(compact, contains('winnerLabel:awaitfetchReferralGameWinnerLabel(games.first.id)'));
+    expect(listen, greaterThan(guard), reason: 'no query before the guest guard');
+    expect(zone, contains('if(active==null){returnconstSizedBox.shrink();}'));
+    expect(zone, isNot(contains('_loadLastDrawnReferralGame')));
   });
 
-  test('displayed Home order: une, ad, parrainage, nouveautés, bientôt finis, terminés, ad', () {
+  test('drawn slot (1.1.5): only without an active game, last game only, never for a guest', () {
+    final zone = methodBody('Widget_buildDrawnReferralGameZone(BuildContextcontext)');
+    final guard = zone.indexOf('if(isGuestOrAnonymous||currentUserUid.isEmpty){returnconstSizedBox.shrink();}');
+    final listen = zone.indexOf('_listenActiveReferralGames();');
+    final noActive = zone.indexOf('if(!_activeReferralGamesLoaded||_activeReferralGame!=null){returnconstSizedBox.shrink();}');
+    final drawn = zone.indexOf('_lastDrawnReferralGameFuture??=_loadLastDrawnReferralGame();');
+    expect(guard, greaterThan(-1));
+    expect(listen, greaterThan(guard));
+    expect(noActive, greaterThan(listen), reason: 'never both an active and a drawn game');
+    expect(drawn, greaterThan(noActive));
+    expect(zone, contains('if(drawn==null){returnconstSizedBox.shrink();}'));
+    expect(zone, contains('winnerLabel:drawn.winnerLabel'));
+    expect(zone, contains("'Letirageaeulieu,mercià touslesparrains\\u00A0!'".replaceAll(' ', '')));
+    // Public projection only (first name and city), never users/{winner}.
+    expect(compact, contains('winnerLabel:awaitfetchReferralGameWinnerLabel(last.id)'));
+    // No 14-day limit any more; the last terminated game only.
+    expect(compact, isNot(contains('_drawnReferralGameDisplayDays')));
+    expect(compact, contains(".where('status',whereIn:kTerminatedReferralGameStatuses)"));
+    expect(compact, contains('pickLastDrawnReferralGame(snapshot.docs)'));
+  });
+
+  test('one listener of _activeReferralGamesStream, cancelled on dispose', () {
+    expect('_activeReferralGamesStream.listen('.allMatches(compact).length, 1);
+    expect(compact, contains('_activeReferralGamesSubscription?.cancel();'));
+  });
+
+  test('pull-to-refresh forgets the cached drawn game (Admin hiding taken into account)', () {
+    final refresh = compact.substring(compact.indexOf('Future<void>_refreshHomeContent()async{'));
+    final body = refresh.substring(0, refresh.indexOf('voiddidChangeAppLifecycleState'));
+    expect(body, contains('_lastDrawnReferralGameFuture=null;'));
+  });
+
+  test('prize-filtered Home: drawn slot after the games, before merchant referral and ad', () {
+    final start = compact.indexOf("branchName:'prize_value_filtered'");
+    expect(start, greaterThan(-1));
+    final branch = compact.substring(start);
+    final drawn = branch.indexOf('_buildDrawnReferralGameZone(context)');
+    final merchant = branch.indexOf('_buildMerchantReferralZone(context)');
+    final ad = branch.indexOf('_buildAdHomeReferralBannerZone(context)');
+    expect(drawn, greaterThan(-1));
+    expect(merchant, greaterThan(drawn));
+    expect(ad, greaterThan(merchant));
+    expect(branch.indexOf('_buildReferralGamesZone(context)'), lessThan(drawn));
+  });
+
+  test('minor Home: no referral game section at all', () {
+    final start = compact.indexOf("branchName:'minor_filtered'");
+    final end = compact.indexOf("branchName:'prize_value_filtered'");
+    final branch = compact.substring(start, end);
+    expect(branch, isNot(contains('_buildReferralGamesZone(')));
+    expect(branch, isNot(contains('_buildDrawnReferralGameZone(')));
+  });
+
+  test('displayed Home order: une, ad, parrainage actif, nouveautés, bientôt finis, terminés, parrainage tiré, parrainage commerçant, ad', () {
     final start = compact.indexOf('if(_showsFullGameCatalog){');
     final end = compact.indexOf("branchName:'minor_filtered'", start);
     expect(start, greaterThan(-1));
@@ -75,6 +124,8 @@ void main() {
       "'NOUVEAUT\\u00C9S'",
       "'BIENT\\u00D4TFINIS'",
       "'JEUXTERMIN\\u00C9S'",
+      '_buildDrawnReferralGameZone(context)',
+      '_buildMerchantReferralZone(context)',
       '_buildAdHomeReferralBannerZone(context)',
     ];
     var previous = -1;

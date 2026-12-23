@@ -28,7 +28,8 @@ void main() {
   final guardStart = zoneStart >= 0
       ? source.indexOf('if (isGuestOrAnonymous ||', zoneStart)
       : -1;
-  const streamCall = 'stream: _activeReferralGamesStream';
+  // The single listener is opened only after the guard (1.1.5).
+  const streamCall = '_listenActiveReferralGames();';
   final guardEnd =
       guardStart >= 0 ? source.indexOf(streamCall, guardStart) : -1;
 
@@ -40,6 +41,20 @@ void main() {
   });
 
   group('home_joueur_page referral_games guest gate (regression)', () {
+    test('the drawn-game slot has the same guard before any query (1.1.5)', () {
+      final drawnStart = source
+          .indexOf('Widget _buildDrawnReferralGameZone(BuildContext context)');
+      expect(drawnStart, greaterThan(-1));
+      final guard = source.indexOf('if (isGuestOrAnonymous ||', drawnStart);
+      final listen = source.indexOf(streamCall, drawnStart);
+      final load = source.indexOf('_loadLastDrawnReferralGame()', drawnStart);
+      expect(guard, greaterThan(drawnStart));
+      expect(listen, greaterThan(guard));
+      expect(load, greaterThan(listen));
+      expect(source.substring(guard, listen),
+          contains('return const SizedBox.shrink();'));
+    });
+
     test(
         'the guard ahead of the referral_games query rejects a guest '
         'before it fires', () {
