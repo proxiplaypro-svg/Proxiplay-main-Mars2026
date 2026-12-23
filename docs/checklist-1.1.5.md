@@ -6,18 +6,30 @@ Mise à jour : 23/12/2026.
 ## Vue d'ensemble
 
 - [ ] 1. Améliorer le message incitant à scanner les QR codes en boutique.
+      À trancher : message existant depuis la 1.1.3, inchangé depuis. Bilan ci-dessous.
 - [ ] 2. Permettre une tentative supplémentaire en boutique via les QR codes existants.
+      Présent dans le code depuis le 25/10/2026, avec tests. Bilan ci-dessous.
 - [ ] 3. Rendre les notifications push cliquables.
+      Présent dans le code depuis le 06/10/2026, avec tests. Bilan ci-dessous.
 - [ ] 4. Intégrer le règlement du parrainage commerçant et les conditions du bon de 50 €.
+      Présent dans le code depuis novembre 2026. Bilan ci-dessous.
 - [ ] 5. Intégrer le consentement newsletter et sa gestion RGPD.
+      Présent dans le code depuis novembre 2026. Bilan ci-dessous.
 - [ ] 6. Afficher automatiquement les dates de début et de fin du défi d'assiduité.
+      À développer (serveur et application). Bilan ci-dessous.
 - [ ] 7. Afficher le titre personnalisé du défi renseigné dans l'Admin.
+      Présent dans le code. Bilan ci-dessous.
 - [ ] 8. Afficher correctement les centimes des lots. Précisions ci-dessous.
+      À développer (application). Bilan ci-dessous.
 - [ ] 9. Améliorer le cadrage des images des lots.
+      À développer ; aucun changement depuis la 1.1.4. Bilan ci-dessous.
 - [ ] 10. Adapter les instructions dans « Mes lots » lorsque ProxiPlay remet directement le lot.
+      À développer : instructions contradictoires aujourd'hui. Bilan ci-dessous.
 - [ ] 11. Vérifier le comportement des mises à jour Android et iOS.
+      Mécanisme présent depuis août 2026 ; essai sur téléphone à faire. Bilan ci-dessous.
 - [ ] 12. Ajouter la popup « À demain ! » lorsque le joueur a épuisé toutes ses parties, bonus compris, avec
       l'option « J'ai compris, ne plus afficher ce message ».
+      À développer : absent du code. Bilan ci-dessous.
 - [ ] 13. Placer la rubrique « Le jeu du parrainage » selon le statut réel de la campagne : emplacement actuel si elle
       est active, juste après « Jeux terminés » et avant les bandeaux parrainage commerçant et publicité, une fois le
       tirage effectué. Respecter le masquage Admin,
@@ -42,6 +54,30 @@ Mise à jour : 23/12/2026.
       11/12/2026. Reste le déploiement des Functions. Précisions ci-dessous.
 - [ ] 19. Rappel de 18h (parties du jour restantes) : cinq textes en rotation au lieu d'un message unique, sans la
       mention des parties bonus. Développé ; reste le déploiement des Functions. Précisions ci-dessous.
+
+## Bilan des points 1 à 12 (vérification du code, 23/12/2026)
+
+Vérifié dans le code de `release/proxiplay-1.1.5`. « Présent » veut dire présent dans le code, pas validé sur
+téléphone ; la plupart de ces points datent d'avant la 1.1.4. Les versions publiées sur les stores n'ont pas été
+vérifiées. Depuis la 1.1.4 (build 76), l'application n'a reçu que : CGV commerçant, publicité ouvrant un écran,
+correctif du retour arrière, compteur et bannière de parrainage.
+
+| Point | État | Constat |
+|---|---|---|
+| 1. Message incitant à scanner les QR | À trancher | 3 messages (`lib/utils/partner_play_messages.dart`), environ une partie perdue sur trois, depuis la 1.1.3. Inchangé. Suffisant ou à réécrire : décision à prendre. |
+| 2. Tentative supplémentaire avec le QR en boutique | Présent | Une partie gratuite de plus par jeu et par jour (25/10/2026), tests Functions et Flutter. |
+| 3. Notifications push cliquables | Présent | Destination jeu, commerce, écran interne ou URL (06/10/2026), tests. Les rappels automatiques (18h, relance commerçant) n'ont pas de destination : l'appui ouvre l'application. |
+| 4. Règlement du parrainage commerçant | Présent | Conditions versionnées, 50 € en bons cadeaux, programme fermé tant que les conditions ne sont pas publiées depuis l'Admin (novembre 2026). |
+| 5. Consentement newsletter | Présent | À l'inscription et modifiable dans le profil (novembre 2026). |
+| 6. Dates de début et de fin du défi | À développer | `getMonthlyChallengesState` ne renvoie pas `start_date` ni `end_date` ; l'application n'affiche que la date du tirage. |
+| 7. Titre personnalisé du défi | Présent | Titre de l'Admin affiché, sinon « Défi du mois » / « Commerçant du mois ». |
+| 8. Centimes des lots | À développer | `prizeValue` encore lu en entier dans l'application (voir ci-dessous). |
+| 9. Cadrage des images des lots | À développer | Aucun changement depuis la 1.1.4 ; photo recadrée (`BoxFit.cover`) dans la fiche du lot. À juger à l'écran. |
+| 10. « Mes lots », lot remis par ProxiPlay | À développer | La fiche affiche « Remise du lot organisée par Proxiplay » et aussi « Présentez ce code au commerçant » (`lot_detail_joueur_page_widget.dart`). |
+| 11. Mises à jour Android et iOS | Essai à faire | Mise à jour proposée ou obligatoire selon `app_config/mobile_versioning` (août 2026). Aucun test automatique ; essai sur téléphone non fait. |
+| 12. Popup « À demain ! » | À développer | Absente du code. |
+
+Reste à développer pour la 1.1.5 : points 6, 8, 9, 10, 12, 13 (application) et la suite du point 14.
 
 ## 8. Centimes des lots
 
