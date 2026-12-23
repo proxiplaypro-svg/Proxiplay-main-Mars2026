@@ -7,6 +7,7 @@ import 'dart:async';
 import '/auth/firebase_auth/auth_util.dart';
 import '/backend/backend.dart';
 import '/utils/play_balance.dart';
+import '/components/out_of_plays_popup_dialog.dart';
 import '/backend/custom_cloud_functions/custom_cloud_function_response_manager.dart';
 import '/backend/schema/enums/enums.dart';
 import '/components/custom_nav_bar_joueur_widget.dart';
@@ -1157,6 +1158,16 @@ class _JeuDetailJoueurPageWidgetState extends State<JeuDetailJoueurPageWidget> {
             lastPlay.day == now.day;
         final hasPlayedBefore = lastPlay != null && !hasPlayedToday;
         final noRemainingParts = _hasNoRemainingParts(currentUserDocument, now);
+        // Plus aucune partie, bonus compris : popup « À demain ! » (1.1.5).
+        // Pas tant que la partie gratuite du QR en boutique reste possible.
+        final gameIdForPopup = widget.gameDoc?.reference.id ?? '';
+        final shopPlayStillPossible = gameQrToken(gameIdForPopup) != null &&
+            !shopPlayUsedToday(gameIdForPopup, now);
+        if (noRemainingParts && !shopPlayStillPossible) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) unawaited(presentOutOfPlaysPopupIfNeeded(context));
+          });
+        }
 
         // Live copy so the draw result appears as soon as the backend writes it.
         final gameDoc = _liveGameDoc ?? widget.gameDoc!;

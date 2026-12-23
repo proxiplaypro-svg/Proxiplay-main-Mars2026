@@ -1,4 +1,5 @@
 import '/auth/firebase_auth/auth_util.dart';
+import '/components/out_of_plays_popup_dialog.dart';
 import '/backend/backend.dart';
 import '/utils/play_balance.dart';
 import '/backend/schema/enums/enums.dart';
@@ -1824,6 +1825,16 @@ class _HomeJoueurPageWidgetState extends State<HomeJoueurPageWidget>
               iconColor: Color(0xFF2C2F5B),
             ),
           );
+        }
+
+        // Plus aucune partie (ni du jour, ni bonus), hors bonus de
+        // parrainage : popup « À demain ! », une fois par jour au plus.
+        if (hasNoRemainingPart &&
+            currentUserDocument != null &&
+            !isGuestOrAnonymous) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) unawaited(presentOutOfPlaysPopupIfNeeded(context));
+          });
         }
 
         if (hasRemainingPart) {
