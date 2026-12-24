@@ -29,7 +29,8 @@ Mise à jour : 23/12/2026.
 - [ ] 10. Adapter les instructions dans « Mes lots » lorsque ProxiPlay remet directement le lot.
       Développé le 23/12/2026 : lot remis par ProxiPlay, « Communiquez ce code à ProxiPlay pour recevoir votre lot ».
 - [ ] 11. Vérifier le comportement des mises à jour Android et iOS.
-      Mécanisme présent depuis août 2026 ; essai sur téléphone à faire. Bilan ci-dessous.
+      Mécanisme présent depuis août 2026 ; écran Admin « Mises à jour de l'app » (PR Admin #20). Reste : essai sur
+      téléphone, puis procédure de mise à jour obligatoire ci-dessous.
 - [ ] 12. Ajouter la popup « À demain ! » lorsque le joueur a épuisé toutes ses parties, bonus compris, avec
       l'option « J'ai compris, ne plus afficher ce message ».
       Développé le 23/12/2026 : accueil et fiche du jeu, une fois par jour au plus. Reste : essai sur téléphone.
@@ -133,6 +134,46 @@ Pour le défi d'assiduité, le serveur et l'Admin acceptent déjà les centimes.
 - [ ] `lib/models/monthly_challenge_models.dart` : `prizeValue` en `double` dans les deux modèles.
 - [ ] `formatChallengePrizeValue` (`lib/components/monthly_challenge_banner_widget.dart`) : « 11,90 € », « 100 € ».
 - [ ] Cloud Function `getMonthlyChallengesState` : à déployer avec la 1.1.5, après validation.
+
+## 11. Mises à jour Android et iOS, et mise à jour obligatoire
+
+### Fonctionnement (code de l'application depuis la 1.1.0)
+
+Document `app_config/mobile_versioning`, réglé depuis l'Admin : **Gestion > Mises à jour de l'app**. Vérification à
+l'ouverture de l'application et à chaque retour dans l'application.
+
+- `enabled` : active le mécanisme. `false` : aucune fenêtre.
+- `latest_version` : en dessous, fenêtre « Mise à jour disponible », fermable, reproposée après `remind_later_hours`
+  (24 h par défaut).
+- `min_supported_version` : en dessous, fenêtre « Mise à jour requise », impossible à fermer ; seul bouton : ouvrir
+  le store. Elle bloque tout le monde, commerçants compris.
+- `android_store_url`, `ios_store_url` : obligatoires ; sans lien, la mise à jour obligatoire ne s'affiche pas.
+- Les deux versions doivent être renseignées, sinon rien ne s'affiche. Seul le numéro compte (« 1.1.5 », sans le build).
+- **Un seul réglage pour Android et iOS** : exiger une version absente d'un des deux stores bloque les utilisateurs
+  de ce store sans mise à jour possible.
+
+### Essai sur téléphone (avant la publication)
+
+- [ ] Téléphone de test avec une version installée plus ancienne que celle réglée.
+- [ ] Invitation : `latest_version` supérieure à la version installée ; la fenêtre s'affiche, se ferme, revient après
+      le délai ; le bouton ouvre le bon store.
+- [ ] Obligatoire : `min_supported_version` supérieure à la version installée ; fenêtre impossible à fermer (retour
+      Android compris), bouton vers le store.
+- [ ] « Désactiver tout de suite » dans l'Admin : au retour dans l'application, plus de fenêtre.
+- [ ] Remettre ensuite le réglage dans son état d'origine (noté avant l'essai).
+
+### Procédure pour la 1.1.5
+
+1. [ ] Publier la 1.1.5 sur Google Play **et** sur l'App Store.
+2. [ ] Vérifier sur un téléphone de chaque plateforme, avec un compte de test, que la 1.1.5 est téléchargeable depuis
+       le store (la diffusion peut prendre plusieurs heures).
+3. [ ] Admin : « Dernière version publiée » = 1.1.5, « Version minimale acceptée » inchangée, les deux liens des stores
+       renseignés, activer. Les joueurs reçoivent une invitation, sans blocage.
+4. [ ] Attendre quelques jours et surveiller : retours des joueurs et des commerçants, erreurs, bonne ouverture de la
+       1.1.5.
+5. [ ] Admin : « Version minimale acceptée » = 1.1.5. L'écran demande de confirmer que la version est téléchargeable sur
+       les deux stores. Les versions plus anciennes sont alors bloquées.
+6. [ ] En cas de problème : « Désactiver tout de suite » dans l'Admin débloque tout le monde au retour dans l'application.
 
 ## 13. Rubrique « Le jeu du parrainage » sur l'accueil
 
